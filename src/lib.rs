@@ -1,0 +1,33 @@
+//! Memrium core: what programs share with the shell, without the shell.
+//!
+//! A program that needs to know the installed apps, open a file with the right program, make a thumbnail, read an
+//! archive or an icon document links this crate, not `memrium-de`: nothing here needs a Wayland server, the compositor's
+//! state or its renderer. The shell re-exports these modules (`memrium_de::apps` is `memrium_core::apps`). The rule, and
+//! the map of the rest: docs/ARCHITECTURE.md.
+
+pub mod appleicon;
+pub mod apprules;
+pub mod apps;
+pub mod appscope;
+pub mod archive;
+pub mod colour;
+pub mod cutout;
+pub mod files;
+pub mod fsops;
+pub mod gpu;
+pub mod icondoc;
+pub mod iconrender;
+pub mod menu;
+pub mod mimeapps;
+pub mod ocr;
+pub mod quickmore;
+pub mod recent;
+pub mod semsearch;
+pub mod softapps;
+pub mod solid;
+pub mod svgedit;
+pub mod sysmon;
+pub mod thumbcache;
+pub mod thumbs;
+pub mod video;
+pub mod wallpapers;

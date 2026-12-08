@@ -1,0 +1,49 @@
+[package]
+name = "memrium-core"
+version = "0.1.0"
+edition = "2021"
+description = "What Memrium programs share with the shell, without the shell: installed apps and launching, file operations and MIME handlers, thumbnails, archives, menus as data, icon documents and their renderer, the object cut-out and text recognition, wallpapers."
+license = "MIT"
+repository = "https://github.com/Supchik22/memrium-core"
+
+# Everything here is a library programs link: no Wayland server, no compositor. The shell (`memrium-de`) re-exports these
+# modules; programs use them directly. See docs/ARCHITECTURE.md.
+
+[dependencies]
+chebrium = { git = "https://github.com/Supchik22/chebrium" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+libc = "0.2"
+# the icon renderer on the graphics card (iconrender/gpu.rs)
+wgpu = { version = "25" }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+# the object cut-out and text recognition: tract always, onnxruntime when it is installed (found at run time)
+tract-onnx = "0.21"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "std", "api-22"] }
+libloading = "0.8"
+# the shared thumbnail cache (~/.cache/thumbnails): MD5 file names, text fields in the PNG
+md-5 = "0.10"
+png = "0.17"
+# the first page of a PDF (0.6 is the last that builds on rustc 1.91, see vendor/vello_*)
+hayro = "=0.6.0"
+roxmltree = "0.20"
+ttf-parser = "0.25"
+# archives
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2"] }
+tar = "0.4"
+flate2 = "1"
+bzip2 = "0.5"
+xz2 = "0.1"
+zstd = "0.13"
+sevenz-rust2 = { version = "0.13", default-features = false, features = ["compress"] }
+
+# hayro 0.6 needs vello_* patched to build on rustc 1.91 (the copies live in the memrium repository's vendor/); a patch
+# counts only at the top of a workspace, so a program that builds this alone repeats it
+[patch.crates-io]
+vello_api = { git = "https://github.com/Supchik22/memrium" }
+vello_common = { git = "https://github.com/Supchik22/memrium" }
+vello_cpu = { git = "https://github.com/Supchik22/memrium" }
