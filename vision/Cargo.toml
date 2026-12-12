@@ -3,7 +3,7 @@ name = "memrium-vision"
 version = "0.1.0"
 edition = "2021"
 description = "What Memrium sees in pictures, on this computer only: cutting an object out, reading the text in it, searching pictures by meaning."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 # The neural networks (tract always, onnxruntime when it is installed) live here and nowhere else, so that only the
 # programs that look into pictures carry them.

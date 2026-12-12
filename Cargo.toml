@@ -3,7 +3,7 @@ name = "memrium-core"
 version = "0.1.0"
 edition = "2021"
 description = "What Memrium programs share with the shell, without the shell: installed apps and launching, file operations and MIME handlers, thumbnails, archives, menus as data, icon documents and their renderer, the object cut-out and text recognition, wallpapers."
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/Supchik22/memrium-core"
 
 # Everything here is a library programs link: no Wayland server, no compositor. The shell (`memrium-de`) re-exports these
