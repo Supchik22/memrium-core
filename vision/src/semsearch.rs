@@ -15,8 +15,8 @@
 use ort::session::Session;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const VISION_URL: &str = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx";
 const TEXT_URL: &str = "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/main/onnx/model_quint8_avx2.onnx";
@@ -637,71 +637,6 @@ pub fn build(stop: &AtomicBool) -> Result<usize, String> {
 }
 
 // ------------------------------------------------------------------ searching from the shell
-
-/// Answers queries off the shell's thread: the text tower and the index are loaded on the first query, the index again
-/// when the indexer has written a new one. `results` gives what was found for the latest query once it is ready;
-/// `generation` moves on each time new results are there.
-pub struct Searcher {
-    tx: Mutex<mpsc::Sender<String>>,
-    done: Arc<Mutex<(String, Vec<Hit>)>>,
-    generation: Arc<AtomicU64>,
-}
-
-impl Searcher {
-    pub fn new() -> Arc<Searcher> {
-        let (tx, rx) = mpsc::channel::<String>();
-        let done = Arc::new(Mutex::new((String::new(), Vec::new())));
-        let generation = Arc::new(AtomicU64::new(0));
-        let (d, g) = (done.clone(), generation.clone());
-        std::thread::Builder::new()
-            .name("semantic-search".into())
-            .spawn(move || {
-                let mut clip: Option<Clip> = None;
-                let mut tried = false;
-                let (mut index, mut stamp) = (Index::default(), None);
-                while let Ok(mut q) = rx.recv() {
-                    // only the latest query matters
-                    while let Ok(next) = rx.try_recv() {
-                        q = next;
-                    }
-                    let now = std::fs::metadata(index_path()).and_then(|m| m.modified()).ok();
-                    if now != stamp {
-                        index = Index::load(&index_path());
-                        stamp = now;
-                    }
-                    if clip.is_none() && !tried && models_present() {
-                        tried = true;
-                        clip = Clip::load(false).map_err(|e| eprintln!("semantic search: {e}")).ok();
-                    }
-                    let qvec = clip.as_ref().and_then(|c| c.embed_text(&q).ok());
-                    let hits = index.search(qvec.as_deref(), &q, 6);
-                    if let Ok(mut d) = d.lock() {
-                        *d = (q, hits);
-                    }
-                    g.fetch_add(1, Ordering::Relaxed);
-                }
-            })
-            .ok();
-        Arc::new(Searcher { tx: Mutex::new(tx), done, generation })
-    }
-
-    /// Ask for `query` (answered in the background).
-    pub fn ask(&self, query: &str) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(query.to_string());
-        }
-    }
-
-    /// What was found for `query`, if that is the latest answer.
-    pub fn results(&self, query: &str) -> Option<Vec<Hit>> {
-        let d = self.done.lock().ok()?;
-        (d.0 == query).then(|| d.1.clone())
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-}
 
 #[cfg(test)]
 mod tests {

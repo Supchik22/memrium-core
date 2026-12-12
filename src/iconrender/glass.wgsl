@@ -305,7 +305,9 @@ fn hill(@builtin(global_invocation_id) g: vec3<u32>) {
     if l > 1e-7 {
         nrm = vec2<f32>(-gx / l, -gy / l);
     }
-    planes[at(p.dst, y * n + x)] = vec4<f32>(nrm, l, 0.0);
+    // .w: how much of the lens fits in the shape (none in a stroke thinner than it); p.fade is the lens's width here
+    let deep = bilinear(p.src, f32(x) - nrm.x * p.fade * 0.8, f32(y) - nrm.y * p.fade * 0.8).w;
+    planes[at(p.dst, y * n + x)] = vec4<f32>(nrm, l, ease((deep - 0.55) / 0.3));
     if l > 0.0 {
         atomicMax(&peaks[p.pk], bitcast<u32>(l));
     }
@@ -383,7 +385,7 @@ fn bend_behind(@builtin(global_invocation_id) g: vec3<u32>) {
     if w <= 0.0 { return; }
     let h = planes[at(p.src3, i)];
     let s = h.z / peak(p.pk, 1e-6);
-    let k2 = s * s;
+    let k2 = s * s * h.w;
     if k2 <= 0.0 { return; }
     let d = -h.xy * p.bend_out * k2;
     let x = f32(g.x);
@@ -405,7 +407,7 @@ fn inner_bend(@builtin(global_invocation_id) g: vec3<u32>) {
     if la <= 0.0 { return; }
     let h = planes[at(p.src3, i)];
     let s = h.z / peak(p.pk, 1e-6);
-    let k2 = s * s;
+    let k2 = s * s * h.w;
     if k2 <= 0.0 { return; }
     let v = bilinear(p.src, f32(g.x) - h.x * p.bend_in * k2, f32(g.y) - h.y * p.bend_in * k2);
     let w = ease((v.w / max(la, 1e-4) - 0.3) / 0.6);
@@ -467,10 +469,12 @@ fn specular(@builtin(global_invocation_id) g: vec3<u32>) {
     let a = planes[at(p.src, i)].w;
     if a <= 0.0 { return; }
     let nrm = planes[at(p.src2, i)].xy;
+    // (none in a stroke thinner than the lens: an even rim and no soft light there, else the light is patches)
+    let thick = planes[at(p.src2, i)].w;
     let nd = nrm.x * p.lx + nrm.y * p.ly;
     let edge = clamp((2.0 * (1.0 - planes[at(p.src4, i)].w) - 0.5) * p.edge_sharp + 0.5, 0.0, 1.0);
-    let halo = clamp(2.0 * (1.0 - planes[at(p.src3, i)].w), 0.0, 1.0) * (1.0 - 0.7 * p.sharp01);
-    let spec = spow(max(nd, 0.0), 1.6) + spow(max(-nd, 0.0), 2.4) * 0.65;
+    let halo = clamp(2.0 * (1.0 - planes[at(p.src3, i)].w), 0.0, 1.0) * (1.0 - 0.7 * p.sharp01) * thick;
+    let spec = mix(0.25, spow(max(nd, 0.0), 1.6) + spow(max(-nd, 0.0), 2.4) * 0.65, thick);
     let j = at(p.dst, i);
     let acc = planes[j];
     let da = acc.w;

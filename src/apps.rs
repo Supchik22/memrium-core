@@ -421,6 +421,8 @@ pub fn search<'a>(apps: &'a [AppEntry], query: &str, limit: usize) -> Vec<&'a Ap
     if q.is_empty() {
         return Vec::new();
     }
+    // (by sound, across the alphabets: "kalkulyator" finds "Калькулятор")
+    let finder = chebrium::find::Finder::new(&q);
     let mut scored: Vec<(i32, &AppEntry)> = apps
         .iter()
         .filter_map(|a| {
@@ -437,6 +439,10 @@ pub fn search<'a>(apps: &'a [AppEntry], query: &str, limit: usize) -> Vec<&'a Ap
                 30
             } else if a.keywords.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q) {
                 20
+            } else if finder.matches(&a.name) {
+                40
+            } else if finder.matches(&a.generic_name) || finder.matches(&a.keywords) {
+                15
             } else {
                 return None;
             };

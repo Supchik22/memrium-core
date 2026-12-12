@@ -326,7 +326,7 @@ impl Job {
         if slope {
             let bezel = (0.09 * nf * tune.lens_width.clamp(0.2, 3.0)).max(2.0);
             self.blur(LAYER, B1, bezel * 0.45);
-            self.op(Pass::Hill, Params { src: B1, dst: NRM, ..base });
+            self.op(Pass::Hill, Params { src: B1, dst: NRM, fade: bezel, ..base });
         }
         if glass && g.bevel > 0.0 {
             self.blur(LAYER, B1, nf * (0.008 + 0.06 * g.bevel_width.clamp(0.0, 1.0)) / sharp);

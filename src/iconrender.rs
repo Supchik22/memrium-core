@@ -1718,10 +1718,13 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
     let bezel = (0.09 * nf * tune.lens_width.clamp(0.2, 3.0)).max(2.0);
     // (these are written wherever they are read: within a pixel of what the blurred shape reaches)
     let (mut nrm_x, mut nrm_y, mut slope) = (Plane::default(), Plane::default(), Plane::default());
+    // how much of the lens fits in the shape: none in a stroke thinner than the lens, where the two edges would bend the
+    // picture towards each other and leave blotches along its middle
+    let mut thick = Plane::default();
     if glass && (g.specular > 0.0 || g.refraction > 0.0 || g.inner_shadow > 0.0) {
         let mut hill = alpha.clone();
         let reach = blur_grow(&mut hill, n, bezel * 0.45, bb, room).grow(1, n);
-        (nrm_x, nrm_y, slope) = (Plane::any(n * n), Plane::any(n * n), Plane::any(n * n));
+        (nrm_x, nrm_y, slope, thick) = (Plane::any(n * n), Plane::any(n * n), Plane::any(n * n), Plane::any(n * n));
         let at = |x: usize, y: usize| hill[y.min(n - 1) * n + x.min(n - 1)];
         let mut peak = 1e-6f32;
         for y in reach.y0..reach.y1 {
@@ -1733,6 +1736,13 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
                 (nrm_x[y * n + x], nrm_y[y * n + x]) = if l > 1e-7 { (-gx / l, -gy / l) } else { (0.0, -1.0) };
                 slope[y * n + x] = l;
                 peak = peak.max(l);
+                // a step inwards from here is still deep in the shape, unless it has come out of the other side
+                let (ix, iy) = (x as f32 - nrm_x[y * n + x] * bezel * 0.8, y as f32 - nrm_y[y * n + x] * bezel * 0.8);
+                let (x0, y0) = (ix.clamp(0.0, (n - 1) as f32), iy.clamp(0.0, (n - 1) as f32));
+                let (fx, fy) = (x0.fract(), y0.fract());
+                let (x0, y0) = (x0 as usize, y0 as usize);
+                let deep = mix(mix(at(x0, y0), at(x0 + 1, y0), fx), mix(at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx), fy);
+                thick[y * n + x] = smooth((deep - 0.55) / 0.3);
             }
         }
         for y in reach.y0..reach.y1 {
@@ -1763,7 +1773,7 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
             return 0.0;
         }
         let k = slope[i];
-        k * k
+        k * k * thick[i]
     };
 
     // the layer's own colour glowing round it
@@ -1972,8 +1982,10 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
             let (nx, ny) = (nrm_x[i], nrm_y[i]);
             let nd = nx * lx + ny * ly;
             let edge = ((2.0 * (1.0 - line[i]) - 0.5) * tune.edge_sharp + 0.5).clamp(0.0, 1.0);
-            let glow = (2.0 * (1.0 - near[i])).clamp(0.0, 1.0) * (1.0 - 0.7 * sharp01);
-            let spec = nd.max(0.0).powf(1.6) + (-nd).max(0.0).powf(2.4) * 0.65;
+            // (in a stroke thinner than the lens the edge faces nowhere in particular: it gets an even rim and no soft light,
+            // else the light there is patches)
+            let glow = (2.0 * (1.0 - near[i])).clamp(0.0, 1.0) * (1.0 - 0.7 * sharp01) * thick[i];
+            let spec = mix(0.25, nd.max(0.0).powf(1.6) + (-nd).max(0.0).powf(2.4) * 0.65, thick[i]);
             let da = accum.c[3][i];
             // (the rim fades where the glass is already bright, so that it never blows out to white)
             let lum = if da > 1e-4 { (0.299 * accum.c[0][i] + 0.587 * accum.c[1][i] + 0.114 * accum.c[2][i]) / da } else { 0.0 };

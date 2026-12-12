@@ -116,6 +116,8 @@ pub enum FilesStyle {
 pub struct FilesPrefs {
     /// name of the preset this started from (display only)
     pub preset: String,
+    /// always Dolphin: not read from the file nor written to it, so an old saved choice does not bring the other one back
+    #[serde(skip)]
     pub style: FilesStyle,
     pub view: ViewMode,
     pub sidebar: bool,
@@ -154,7 +156,7 @@ impl FilesPrefs {
     pub fn preset(name: &str) -> FilesPrefs {
         let base = FilesPrefs {
             preset: name.to_string(),
-            style: FilesStyle::Glass,
+            style: FilesStyle::Dolphin,
             view: ViewMode::Details,
             sidebar: true,
             sidebar_w: 170.0,
@@ -180,7 +182,7 @@ impl FilesPrefs {
             "Icons" | "Finder" => FilesPrefs { view: ViewMode::Icons, sidebar_w: 170.0, icon_size: 72.0, status_bar: false, col_kind: false, ..base },
             "Details" | "Explorer" => FilesPrefs { toolbar_labels: true, path_style: PathStyle::Address, selection_row: true, row_h: 32.0, sidebar_headers: false, ..base },
             "Minimal" => FilesPrefs { view: ViewMode::Compact, sidebar: false, status_bar: false, row_h: 28.0, ..base },
-            _ => FilesPrefs { style: FilesStyle::Dolphin, view: ViewMode::Icons, sidebar_w: 170.0, row_h: 28.0, ..base },
+            _ => FilesPrefs { view: ViewMode::Icons, sidebar_w: 170.0, row_h: 28.0, ..base },
         }
     }
 
