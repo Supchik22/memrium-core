@@ -1,6 +1,6 @@
 //! Reminders in notes. A time written in an unticked checklist item ("call завтра о 9", "buy bread in 20 minutes")
 //! becomes a mark with the exact date, `@2026-12-11 09:00`, which Notes shows as a small bell and which a background
-//! `memrium_notes --remind` turns into a notification when its time comes.
+//! `memrium_myelin --remind` turns into a notification when its time comes.
 
 use std::collections::HashMap;
 use std::ops::Range;

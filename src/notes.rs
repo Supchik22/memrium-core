@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn what_is_taken_from_a_page_goes_into_one_note() {
-        let d = std::env::temp_dir().join(format!("memrium-notes-clip-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("memrium-myelin-clip-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let url = "https://www.example.org/a_(b)";
         let Clipped::New(path) = clip_in(&d, "A page: of things", url, "first\n\nsecond").unwrap() else { panic!() };
@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn words_find_notes_and_the_title_counts_first() {
-        let d = std::env::temp_dir().join(format!("memrium-notes-search-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("memrium-myelin-search-{}", std::process::id()));
         std::fs::create_dir_all(d.join("Home")).unwrap();
         std::fs::create_dir_all(d.join(".trash")).unwrap();
         std::fs::write(d.join("a.md"), "# Trip\n\n- [ ] buy **milk** for the road\n![p](.attachments/milkphoto.png)\n").unwrap();

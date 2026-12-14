@@ -169,8 +169,9 @@ pub fn scan() -> Vec<AppEntry> {
 
 /// The programs of the desktop that ship beside it and have no desktop file: (executable, id, name, kind of program,
 /// icon, search words, categories). Each is listed when its executable is there.
-const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 17] = [
+const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 18] = [
     ("memrium_files", "memrium-files", "Files", "File Manager", "memrium-files", "folder browse explorer finder dolphin documents downloads", &["Utility", "FileManager"]),
+    ("memrium_mixer", "memrium-mixer", "Memrium Mixer", "Sound Mixer", "multimedia-volume-control", "sound audio volume mixer patchbay pipewire speakers headphones microphone helvium pavucontrol звук мікшер гучність", &["AudioVideo", "Audio", "Mixer"]),
     ("memrium_calc", "memrium-calc", "Memrium Calculator", "Calculator", "memrium-calc", "calc math sum arithmetic numbers", &["Utility", "Calculator"]),
     ("memrium_endorphin", "memrium-endorphin", "Memrium Endorphin", "Media Player", "memrium-endorphin", "video audio music movie mpv film", &["AudioVideo", "Player"]),
     ("memrium_snake", "memrium-snake", "Memrium Snake", "Game", "memrium-snake", "snake game arcade retro nokia", &["Game", "ArcadeGame"]),
@@ -185,7 +186,7 @@ const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 17] = [
     ("memrium_packages", "memrium-packages", "Memrium Packages", "Package Browser", "memrium-packages", "packages nix nixpkgs software install store apps programs search browse", &["System", "PackageManager"]),
     ("memrium_web", "memrium-web", "Memrium Web", "Web Browser", "memrium-web", "web browser internet http https site page url wpe webkit surf", &["Network", "WebBrowser"]),
     ("memrium_legramium", "memrium-legramium", "Memrium Legramium", "Messenger", "memrium-legramium", "telegram chat messages messenger legramium contacts", &["Network", "InstantMessaging"]),
-    ("memrium_notes", "memrium-notes", "Memrium Notes", "Notes", "org.gnome.Gnote", "notes note notebook markdown memo todo checklist list write нотатки нотатка записи", &["Office", "Utility"]),
+    ("memrium_myelin", "memrium-myelin", "Memrium Myelin", "Notes", "memrium-myelin", "myelin notes note notebook markdown memo todo checklist list write нотатки нотатка записи", &["Office", "Utility"]),
     ("memrium_maps", "memrium-maps", "Memrium Maps", "Maps", "memrium-maps", "map maps openstreetmap osm 3d buildings navigation location place search street city", &["Utility", "Maps"]),
 ];
 

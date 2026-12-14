@@ -25,6 +25,7 @@ pub mod quickmore;
 pub mod recent;
 pub mod softapps;
 pub mod solid;
+pub mod sound;
 pub mod speech;
 pub mod svgedit;
 pub mod sysmon;
