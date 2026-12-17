@@ -35,3 +35,4 @@ pub mod thumbs;
 pub mod video;
 pub mod wallpapers;
 pub mod webtabs;
+pub mod plugins;

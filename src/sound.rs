@@ -39,8 +39,10 @@ pub struct Node {
     pub key: String,
     pub name: String,
     pub detail: String,
-    /// as loud as the slider shows it (1.0: full)
+    /// as loud as the slider shows it (1.0: full): the loudest of the channels
     pub volume: f32,
+    /// each channel, on the slider's scale (empty: not said)
+    pub levels: Vec<f32>,
     pub muted: bool,
     /// sound goes through it now
     pub running: bool,
@@ -69,6 +71,15 @@ pub struct Tech {
     pub api: String,
     pub binary: String,
     pub media: String,
+    /// the program's process number as it says (inside a sandbox it is the sandbox's own, not ours), and the id it
+    /// gives itself (a Flatpak's, a portal's)
+    pub pid: u32,
+    pub app_id: String,
+    /// what a device says it is (`headphones`, `speaker`, `microphone`, `hdmi`...), the icon it names, and whether it
+    /// is one made in software (a virtual cable or microphone) and not a piece of hardware
+    pub form: String,
+    pub icon: String,
+    pub virt: bool,
 }
 
 /// A sound card.
@@ -98,6 +109,8 @@ pub struct Graph {
     ports: BTreeMap<u32, Port>,
     /// id -> (from node, to node)
     pub links: BTreeMap<u32, (u32, u32)>,
+    /// id -> (from port, to port)
+    link_ports: BTreeMap<u32, (u32, u32)>,
     pub default_sink: String,
     pub default_source: String,
     /// (card, HDMI output) with nothing plugged into it
@@ -119,6 +132,7 @@ impl Graph {
                 self.nodes.remove(&id);
                 self.ports.remove(&id);
                 self.links.remove(&id);
+                self.link_ports.remove(&id);
                 continue;
             }
             let info = &o["info"];
@@ -134,6 +148,9 @@ impl Graph {
                 "Link" => {
                     if let (Some(a), Some(b)) = (number(&info["output-node-id"]), number(&info["input-node-id"])) {
                         self.links.insert(id, (a as u32, b as u32));
+                    }
+                    if let (Some(a), Some(b)) = (number(&info["output-port-id"]), number(&info["input-port-id"])) {
+                        self.link_ports.insert(id, (a as u32, b as u32));
                     }
                 }
                 "Device" => {
@@ -173,8 +190,12 @@ impl Graph {
             Some("Audio/Source" | "Audio/Source/Virtual") => Kind::Source,
             _ => return,
         };
+        // (the Mixer's own level meters are not programs that record)
+        if text("node.name") == "memrium-meter" {
+            return;
+        }
         // (the streams inside a loopback or a filter are its own wiring, not programs)
-        if kind.is_stream() && !text("node.link-group").is_empty() {
+        if kind.is_stream() && !text("node.link-group").is_empty() && !(text("node.name").starts_with("memrium-block.") && kind == Kind::Playing) {
             return;
         }
         let first = |keys: &[&str]| keys.iter().map(|k| text(k)).find(|v| !v.is_empty()).unwrap_or_default();
@@ -192,11 +213,12 @@ impl Graph {
         let detail = if kind.is_stream() { text("media.name") } else { String::new() };
         let old = self.nodes.get(&id);
         let (mut volume, mut muted) = old.map_or((1.0, false), |n| (n.volume, n.muted));
+        let mut levels = old.map_or_else(Vec::new, |n| n.levels.clone());
         for p in info["params"]["Props"].as_array().into_iter().flatten() {
             if let Some(all) = p["channelVolumes"].as_array().filter(|a| !a.is_empty()) {
                 // PipeWire keeps the power; a slider goes by its cube root
-                let sum: f64 = all.iter().filter_map(Value::as_f64).sum();
-                volume = (sum / all.len() as f64).cbrt() as f32;
+                levels = all.iter().filter_map(Value::as_f64).map(|v| v.cbrt() as f32).collect();
+                volume = levels.iter().copied().fold(0.0, f32::max);
             }
             if let Some(m) = p["mute"].as_bool() {
                 muted = m;
@@ -225,8 +247,13 @@ impl Graph {
             api: text("client.api"),
             binary: text("application.process.binary"),
             media: text("media.name"),
+            pid: number(&props["application.process.id"]).unwrap_or(0) as u32,
+            form: text("device.form-factor"),
+            icon: text("device.icon-name"),
+            virt: props["node.virtual"].as_bool().unwrap_or(false) || props["media.class"].as_str().is_some_and(|c| c.ends_with("/Virtual")) || (!kind.is_stream() && props["device.id"].is_null() && text("api.alsa.path").is_empty() && text("api.bluez5.address").is_empty() && text("alsa.id").is_empty()),
+            app_id: first(&["application.id", "pipewire.access.portal.app_id", "pipewire.access.portal.root"]),
         };
-        self.nodes.insert(id, Node { id, serial, kind, key: text("node.name"), name, detail, volume, muted, running, web, hints, hdmi, tech });
+        self.nodes.insert(id, Node { id, serial, kind, key: text("node.name"), name, detail, volume, levels, muted, running, web, hints, hdmi, tech });
     }
 
     /// What a device's card is in use for there ("Headphones"), if the card says.
@@ -254,6 +281,46 @@ impl Graph {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The wires of a program channel by channel: (program, device, "FL").
+    pub fn channel_wires(&self) -> Vec<(u32, u32, String)> {
+        let mut out: Vec<(u32, u32, String)> = self
+            .links
+            .iter()
+            .filter(|(_, (a, b))| self.nodes.get(a).is_some_and(|n| n.kind.gives()) && self.nodes.get(b).is_some_and(|n| !n.kind.gives()))
+            .filter_map(|(id, (a, b))| Some((*a, *b, self.ports.get(&self.link_ports.get(id)?.0)?.channel.clone())))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Every wire with the channel at each end: (from, its channel, to, its channel).
+    pub fn port_wires(&self) -> Vec<(u32, String, u32, String)> {
+        let channel = |port: u32| self.ports.get(&port).map(|p| p.channel.clone());
+        let mut out: Vec<(u32, String, u32, String)> = self
+            .links
+            .iter()
+            .filter(|(_, (a, b))| self.nodes.get(a).is_some_and(|n| n.kind.gives()) && self.nodes.get(b).is_some_and(|n| !n.kind.gives()))
+            .filter_map(|(id, (a, b))| {
+                let ports = self.link_ports.get(id)?;
+                Some((*a, channel(ports.0)?, *b, channel(ports.1)?))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The port pairs that wire `from` to `to`, each end all of it or one channel of it.
+    fn between(&self, from: u32, from_channel: Option<&str>, to: u32, to_channel: Option<&str>) -> Vec<(u32, u32)> {
+        if from_channel.is_none() && to_channel.is_none() {
+            return self.pairs(from, to);
+        }
+        let side = |node: u32, out: bool, only: Option<&str>| self.ports.iter().filter(|(_, p)| p.node == node && p.out == out && !p.monitor && only.is_none_or(|c| p.channel == c)).map(|(id, _)| *id).collect::<Vec<_>>();
+        let (outs, ins) = (side(from, true, from_channel), side(to, false, to_channel));
+        outs.iter().flat_map(|o| ins.iter().map(move |i| (*o, *i))).collect()
     }
 
     /// The port pairs that wire `from` to `to`: channel to channel, one channel to all, the rest in order.
@@ -334,6 +401,60 @@ pub fn disconnect(g: &Graph, from: u32, to: u32) {
     for (id, _) in g.links.iter().filter(|(_, ends)| **ends == (from, to)) {
         run("pw-link", &["-d".into(), id.to_string()]);
     }
+}
+
+/// The loudness of the two channels of a stereo program or device by themselves.
+pub fn set_channels(node: u32, left: f32, right: f32) {
+    // PipeWire keeps the power, the cube of what a slider shows
+    let power = |v: f32| v.clamp(0.0, 1.5).powi(3);
+    run("pw-cli", &["set-param".into(), node.to_string(), "Props".into(), format!("{{ channelVolumes: [ {:.6}, {:.6} ] }}", power(left), power(right))]);
+}
+
+/// Wires one channel ("FL", "FR") of a program to the same channel of `device`; unless `also`, away from where it was.
+pub fn move_channel(g: &Graph, stream: u32, channel: &str, device: u32, also: bool) {
+    let Some(out) = g.ports.iter().find(|(_, p)| p.node == stream && p.out && !p.monitor && p.channel == channel).map(|p| *p.0) else { return };
+    let ins: Vec<(u32, &str)> = g.ports.iter().filter(|(_, p)| p.node == device && !p.out && !p.monitor).map(|(id, p)| (*id, p.channel.as_str())).collect();
+    let Some(to) = ins.iter().find(|i| i.1 == channel).or_else(|| ins.first()).map(|i| i.0) else { return };
+    if !also {
+        for (id, _) in g.link_ports.iter().filter(|(id, ends)| ends.0 == out && ends.1 != to && g.links.get(id).is_some_and(|l| g.nodes.contains_key(&l.1))) {
+            run("pw-link", &["-d".into(), id.to_string()]);
+        }
+    }
+    run("pw-link", &[out.to_string(), to.to_string()]);
+}
+
+/// Takes one channel of a program off `device`.
+pub fn cut_channel(g: &Graph, stream: u32, channel: &str, device: u32) {
+    for (id, ends) in g.link_ports.iter().filter(|(id, _)| g.links.get(id) == Some(&(stream, device))) {
+        if g.ports.get(&ends.0).is_some_and(|p| p.channel == channel) {
+            run("pw-link", &["-d".into(), id.to_string()]);
+        }
+    }
+}
+
+/// One more wire between two ends, each all of a node or one channel of it.
+pub fn link(g: &Graph, from: u32, from_channel: Option<&str>, to: u32, to_channel: Option<&str>) {
+    for (a, b) in g.between(from, from_channel, to, to_channel) {
+        run("pw-link", &[a.to_string(), b.to_string()]);
+    }
+}
+
+/// Takes such a wire away.
+pub fn unlink(g: &Graph, from: u32, from_channel: Option<&str>, to: u32, to_channel: Option<&str>) {
+    let ends: Vec<u32> = g.ports.iter().filter(|(_, p)| (p.node == from && p.out && from_channel.is_none_or(|c| p.channel == c)) || (p.node == to && !p.out && to_channel.is_none_or(|c| p.channel == c))).map(|(id, _)| *id).collect();
+    for (id, (o, i)) in &g.link_ports {
+        if g.links.get(id) == Some(&(from, to)) && ends.contains(o) && ends.contains(i) {
+            run("pw-link", &["-d".into(), id.to_string()]);
+        }
+    }
+}
+
+/// Puts a program whose channels went different ways back on one `device`.
+pub fn join(g: &Graph, stream: u32, device: u32) {
+    for (_, to) in g.wires().into_iter().filter(|w| w.0 == stream && w.1 != device) {
+        disconnect(g, stream, to);
+    }
+    connect(g, stream, device);
 }
 
 /// A page of Memrium Web that makes sound: its sandbox hides which stream is whose, so the browser writes down its
@@ -433,5 +554,45 @@ mod tests {
         g.apply(&json!([{"id": 5, "info": null}]));
         g.apply(&json!([{"id": 20, "info": null}, {"id": 1, "info": null}]));
         assert!(g.wires().is_empty() && g.nodes.len() == 1);
+    }
+}
+
+
+/// A short test sound, a note in the left speaker and then a higher one in the right, played at `device` only.
+pub fn test_tone(g: &Graph, device: u32) {
+    let Some(serial) = g.nodes.get(&device).map(|n| n.serial) else { return };
+    let rate = 48_000u32;
+    let mut pcm: Vec<i16> = Vec::new();
+    for (left, hz) in [(true, 523.25f32), (false, 659.25f32)] {
+        let n = (rate as f32 * 0.45) as usize;
+        for i in 0..n {
+            let t = i as f32 / rate as f32;
+            let fade = (i.min(n - i) as f32 / (rate as f32 * 0.03)).min(1.0);
+            let v = ((t * hz * std::f32::consts::TAU).sin() * 0.28 * fade * f32::from(i16::MAX)) as i16;
+            pcm.extend(if left { [v, 0] } else { [0, v] });
+        }
+    }
+    let mut wav = Vec::new();
+    let bytes = (pcm.len() * 2) as u32;
+    wav.extend(b"RIFF");
+    wav.extend((36 + bytes).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 4).to_le_bytes());
+    wav.extend(4u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(bytes.to_le_bytes());
+    for v in pcm {
+        wav.extend(v.to_le_bytes());
+    }
+    let dir = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache"))).unwrap_or_else(std::env::temp_dir).join("memrium");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("mixer-test.wav");
+    if std::fs::write(&file, wav).is_ok() {
+        run("pw-play", &["--target".into(), serial.to_string(), file.to_string_lossy().into_owned()]);
     }
 }
