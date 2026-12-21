@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
+    <img src="icon.png" width="128" height="128" alt="memrium-core">
+  </picture>
+</p>
+
 # memrium-core
 
 What [Memrium](https://github.com/Supchik22/memrium-desktop) programs share with the shell, without the shell: a program
@@ -7,7 +14,7 @@ that needs it links this crate, not the compositor's library.
 |---|---|
 | `apps`, `apprules`, `appscope`, `softapps` | installed applications (`.desktop`, icon themes) and launching them with the desktop's rules |
 | `mimeapps`, `fsops`, `recent`, `files` | file types and their programs (Open With), file operations, trash, recent files, the file manager's preferences |
-| `thumbs`, `thumbcache`, `quickmore`, `video` | thumbnails (the shared freedesktop cache), document, font and 3D previews, video frames |
+| `thumbs`, `thumbcache`, `video` | thumbnails (the shared freedesktop cache), video frames (document, font and 3D previews moved to `memrium-quicklook`) |
 | `archive` | reading and writing zip, tar, 7z and compressed files |
 | `menu` | menu entries as data |
 | `icondoc`, `iconrender`, `solid`, `svgedit`, `colour`, `appleicon` | Memrium icon documents (`.memicon`) and their renderer |
