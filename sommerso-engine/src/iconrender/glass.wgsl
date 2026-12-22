@@ -607,7 +607,12 @@ fn frost(@builtin(global_invocation_id) g: vec3<u32>) {
     let w = clamp(alphas[aat(ps[z].src2, i)], 0.0, 1.0);
     if w > 0.0 {
         let j = at(ps[z].dst, i);
-        planes[j] = mix(planes[j], planes[at(ps[z].src, i)], w);
+        var v = planes[at(ps[z].src, i)];
+        // (over a picture that fills its square: the blur takes in nothing from beyond the edge, and is no thinner for it)
+        if ps[z].flag != 0u && v.w > 1e-4 {
+            v = v / v.w;
+        }
+        planes[j] = mix(planes[j], v, w);
     }
 }
 

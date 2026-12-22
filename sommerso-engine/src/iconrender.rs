@@ -114,12 +114,14 @@ pub struct Buf {
     pub n: usize,
     /// red, green, blue and alpha, premultiplied
     pub c: [Plane; 4],
+    /// it began as an opaque picture that fills the square (what is behind an icon)
+    pub(crate) ground: bool,
 }
 
 impl Buf {
     /// An empty one.
     pub fn new(n: usize) -> Buf {
-        Buf { n, c: [0; 4].map(|_| Plane::filled(n * n, 0.0)) }
+        Buf { n, c: [0; 4].map(|_| Plane::filled(n * n, 0.0)), ground: false }
     }
 
     /// Of a picture with straight alpha.
@@ -1120,7 +1122,7 @@ impl Renderer {
             Some(_) if self.bare => Buf::new(nn),
             Some(bd) => {
                 let img = if bd.width() == n { (**bd).clone() } else { image::imageops::resize(&**bd, n, n, image::imageops::FilterType::Triangle) };
-                Buf::from_image(&img)
+                Buf { ground: true, ..Buf::from_image(&img) }
             }
             None => Buf::new(nn),
         };
@@ -1664,6 +1666,15 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
         let mut frosted = accum.clone();
         for k in 0..4 {
             blur_need(&mut frosted.c[k], n, nf * 0.045 * g.blur, bb, room);
+        }
+        if accum.ground {
+            // (the blur takes in nothing from beyond the edge, and is no thinner for it)
+            for i in (bb.y0..bb.y1).flat_map(|y| y * n + bb.x0..y * n + bb.x1) {
+                let a = frosted.c[3][i];
+                if a > 1e-4 {
+                    frosted.c.iter_mut().for_each(|c| c[i] /= a);
+                }
+            }
         }
         for i in (bb.y0..bb.y1).flat_map(|y| y * n + bb.x0..y * n + bb.x1) {
             let w = alpha[i].clamp(0.0, 1.0);

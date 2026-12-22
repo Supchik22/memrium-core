@@ -520,6 +520,8 @@ pub(super) struct Job {
     /// the layer being drawn, when its alpha is that of a raster or mask at a place: a mark of it
     shape: Option<(u64, Vec<Piece>)>,
     wanted: Vec<Wanted>,
+    /// the picture lies on another one that fills its square (`Buf::ground`)
+    ground: bool,
     /// the plate's mask, where `mask_off` is
     mask: Option<Arc<Vec<f32>>>,
     peaks: u32,
@@ -773,7 +775,7 @@ impl Job {
         }
         if glass && g.blur > 0.0 {
             self.blur(acc, B1, nf * 0.045 * g.blur);
-            self.op(Pass::Frost, Params { src: B1, src2: LAYER, ..base });
+            self.op(Pass::Frost, Params { src: B1, src2: LAYER, flag: (self.ground && acc == ACC) as u32, ..base });
         }
         if glass && g.refraction > 0.0 && slope {
             self.copy(acc, B1);
@@ -902,6 +904,7 @@ pub(super) fn write(r: &mut Renderer, g: &Gpu, job: &mut Job, doc: &IconDoc, app
         job.mask = Some(mask);
     }
     let behind = r.target.as_ref().and_then(|t| t.behind.as_ref()).filter(|_| !r.bare).map(|_| ());
+    job.ground = !r.bare && (behind.is_some() || r.backdrop.is_some());
     match r.backdrop.clone() {
         _ if behind.is_some() => job.place_behind(),
         Some(bd) if !r.bare => {
