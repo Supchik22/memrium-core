@@ -24,6 +24,7 @@ pub mod notes;
 pub mod remind;
 pub mod recent;
 pub mod softapps;
+pub mod sommerso;
 pub mod solid;
 pub mod sound;
 pub mod speech;

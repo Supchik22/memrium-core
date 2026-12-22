@@ -29,7 +29,8 @@ const MAGIC_V1: &[u8; 8] = b"MEMICON1";
 macro_rules! coded_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident = $code:expr, $label:expr;)+ }) => {
         $(#[$m])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
         pub enum $name { $($var),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$var),+];
@@ -71,14 +72,25 @@ coded_enum!(
         App = 0, "Application";
         Place = 1, "Place";
         MimeType = 2, "File type";
+        // a picture opened to be worked on, no icon: nothing is put under it or on it that was not asked for
+        Picture = 3, "Picture";
     }
 );
 
+impl Default for IconContext {
+    fn default() -> IconContext {
+        IconContext::App
+    }
+}
+
 impl IconContext {
+    /// Those the icon themes have folders for.
+    pub const THEMED: [IconContext; 3] = [IconContext::App, IconContext::Place, IconContext::MimeType];
+
     /// the folder of each size of an icon theme the icons of this context go in
     pub fn dir(self) -> &'static str {
         match self {
-            IconContext::App => "apps",
+            IconContext::App | IconContext::Picture => "apps",
             IconContext::Place => "places",
             IconContext::MimeType => "mimetypes",
         }
@@ -87,13 +99,13 @@ impl IconContext {
     /// the `Context=` of those folders in `index.theme`
     pub fn theme_context(self) -> &'static str {
         match self {
-            IconContext::App => "Applications",
+            IconContext::App | IconContext::Picture => "Applications",
             IconContext::Place => "Places",
             IconContext::MimeType => "MimeTypes",
         }
     }
 
-    /// Is the icon the object itself, with no plate (a folder, a file)?
+    /// Is the icon the object itself, with no plate (a folder, a file, a picture)?
     pub fn is_object(self) -> bool {
         self != IconContext::App
     }
@@ -213,7 +225,7 @@ impl Appearance {
 
 /// A value that looks can override in part: a patch holds only the fields that were changed.
 pub trait Patchable: Copy + PartialEq {
-    type Patch: Copy + PartialEq + Default;
+    type Patch: Copy + PartialEq + Default + Serialize + serde::de::DeserializeOwned;
     fn apply(&self, patch: &Self::Patch) -> Self;
     /// The patch that makes `base` into `new`.
     fn diff(base: &Self, new: &Self) -> Self::Patch;
@@ -289,25 +301,79 @@ impl<T: Patchable> Variants<T> {
     }
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// A patch that says "none" (`null`) is not one that says nothing (no such field).
+fn said<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// The variants of a setting as a file has them: the default look, and by name the looks that change something.
+#[derive(Serialize, Deserialize)]
+#[serde(bound(serialize = "T: Serialize", deserialize = "T: serde::de::DeserializeOwned + Default"), default)]
+struct Written<T: Patchable> {
+    #[serde(flatten)]
+    default: T,
+    looks: std::collections::BTreeMap<String, T::Patch>,
+}
+
+impl<T: Patchable + Default> Default for Written<T> {
+    fn default() -> Written<T> {
+        Written { default: T::default(), looks: Default::default() }
+    }
+}
+
+const LOOK_NAMES: [&str; 5] = ["dark", "clear-light", "clear-dark", "tinted-light", "tinted-dark"];
+
+impl<T: Patchable + Serialize> Serialize for Variants<T> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let looks = LOOK_NAMES.iter().zip(self.slots).filter(|(_, p)| !is_default(p)).map(|(n, p)| (n.to_string(), p)).collect();
+        Written { default: self.default, looks }.serialize(to)
+    }
+}
+
+impl<'de, T: Patchable + serde::de::DeserializeOwned + Default> Deserialize<'de> for Variants<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Variants<T>, D::Error> {
+        let w = Written::<T>::deserialize(from)?;
+        Ok(Variants { default: w.default, slots: LOOK_NAMES.map(|n| w.looks.get(n).copied().unwrap_or_default()) })
+    }
+}
+
 fn pick<T: PartialEq + Copy>(base: T, new: T) -> Option<T> {
     (base != new).then_some(new)
 }
 
 /// The glass settings a look changed.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlassPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub specular: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub blur: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refraction: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub translucency: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ShadowKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow_amount: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bevel: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bevel_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inner_shadow: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub glow: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exterior: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fringe: Option<f32>,
 }
 
@@ -367,16 +433,26 @@ impl Patchable for Glass {
 }
 
 /// The settings of a layer or group that a look changed.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PropsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub blend: Option<Blend>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "said")]
     pub fill: Option<Option<[f32; 3]>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "said")]
     pub gradient: Option<Option<Gradient>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
+    #[serde(skip_serializing_if = "is_default")]
     pub glass: GlassPatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub glass_mode: Option<GlassMode>,
 }
 
@@ -414,12 +490,18 @@ impl Patchable for Props {
 }
 
 /// The plate settings that a look changed.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackgroundPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<FillKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bottom: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "is_default")]
     pub glass: GlassPatch,
 }
 
@@ -437,7 +519,8 @@ impl Patchable for Background {
 }
 
 /// Liquid Glass: how a layer treats the light and what is behind it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Glass {
     pub enabled: bool,
     /// light caught by the edges, 0 .. 1
@@ -497,6 +580,10 @@ impl Default for Blobs {
 }
 
 impl Blobs {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     /// Three blobs spread over the box: a start for a fresh blob gradient.
     pub fn starter(a: [f32; 3], b: [f32; 3]) -> Blobs {
         let mut s = Blobs::default();
@@ -561,12 +648,14 @@ impl Blobs {
 
 /// A gradient the layer is painted with: from colour `a` to `b`, along the angle (0 is from the top to the bottom, degrees,
 /// clockwise) or, when `radial`, from the middle out; or, with `blobs`, spots of colour over `a`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Gradient {
     pub a: [f32; 3],
     pub b: [f32; 3],
     pub angle: f32,
     pub radial: bool,
+    #[serde(skip_serializing_if = "Blobs::is_empty")]
     pub blobs: Blobs,
 }
 
@@ -577,14 +666,17 @@ impl Default for Gradient {
 }
 
 /// The settings of a layer or a group.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Props {
     pub visible: bool,
     pub opacity: f32,
     pub blend: Blend,
     /// the whole layer painted in this one colour instead of its own
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<[f32; 3]>,
     /// the layer painted with a gradient (over `fill`)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gradient: Option<Gradient>,
     /// shift as a fraction of the icon, and size factor
     pub offset: [f32; 2],
@@ -601,7 +693,8 @@ impl Default for Props {
 }
 
 /// The plate the layers sit on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Background {
     pub shape: Shape,
     pub fill: FillKind,
@@ -1388,13 +1481,34 @@ pub fn save(path: &Path, doc: &IconDoc) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     // written next to the file first, so that a crash never leaves half a file
-    let tmp = path.with_extension("memicon.tmp");
-    std::fs::write(&tmp, encode(doc)).map_err(|e| e.to_string())?;
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let bytes = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::sommerso::EXTENSION)) { crate::sommerso::encode(doc)? } else { encode(doc) };
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// A `.sommerso` or a `.memicon` file, by what is in it.
 pub fn load(path: &Path) -> Result<IconDoc, String> {
-    decode(&std::fs::read(path).map_err(|e| e.to_string())?)
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.starts_with(b"PK") { crate::sommerso::decode(&bytes) } else { decode(&bytes) }
+}
+
+/// Is it a document of the editor, by its name?
+pub fn is_document(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(crate::sommerso::EXTENSION) || e.eq_ignore_ascii_case("memicon"))
+}
+
+/// The files of the library; of an icon that is there in both formats, the new one.
+fn library_files() -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(docs_dir()) else { return Vec::new() };
+    let is_new = |p: &Path| p.extension().is_some_and(|e| e == crate::sommerso::EXTENSION);
+    rd.flatten().map(|e| e.path()).filter(|p| is_document(p) && (is_new(p) || !newer(p).exists())).collect()
+}
+
+/// The `.sommerso` file beside a `.memicon` one.
+fn newer(old: &Path) -> PathBuf {
+    old.with_extension(crate::sommerso::EXTENSION)
 }
 
 /// Where the documents are kept: `~/.local/share/memrium/icons`.
@@ -1406,7 +1520,9 @@ pub fn docs_dir() -> PathBuf {
 /// The file of the document of icon `name`.
 pub fn doc_path(name: &str) -> PathBuf {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
-    docs_dir().join(format!("{safe}.memicon"))
+    let old = docs_dir().join(format!("{safe}.memicon"));
+    // (the library is still in the old format; what was moved to the new one stays in it)
+    Some(newer(&old)).filter(|n| n.exists()).unwrap_or(old)
 }
 
 /// Saves the document of a picture that a tool drew (the `examples/*_icon.rs` programs), but never over a file that is not
@@ -1447,14 +1563,12 @@ pub fn save_generated(doc: &IconDoc) -> Result<bool, String> {
 
 /// The names of the icons that have a document.
 pub fn saved_names() -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(docs_dir()) else { return Vec::new() };
-    rd.flatten().filter_map(|e| load(&e.path()).ok().map(|d| d.name)).collect()
+    library_files().iter().filter_map(|p| load(p).ok().map(|d| d.name)).collect()
 }
 
 /// Every saved document.
 pub fn saved_docs() -> Vec<IconDoc> {
-    let Ok(rd) = std::fs::read_dir(docs_dir()) else { return Vec::new() };
-    let mut docs: Vec<IconDoc> = rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "memicon")).filter_map(|e| load(&e.path()).ok()).collect();
+    let mut docs: Vec<IconDoc> = library_files().iter().filter_map(|p| load(p).ok()).collect();
     docs.sort_by(|a, b| a.name.cmp(&b.name));
     docs
 }

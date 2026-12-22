@@ -2431,10 +2431,10 @@ pub fn theme_dirs() -> Vec<std::path::PathBuf> {
 
 fn write_index(out: &std::path::Path, source: &str) -> Result<(), String> {
     let name = out.file_name().map_or(THEME_NAME.to_string(), |n| n.to_string_lossy().to_string());
-    let each = || IconContext::ALL.iter().flat_map(|c| THEME_SIZES.iter().map(move |s| (*c, *s)));
+    let each = || IconContext::THEMED.iter().flat_map(|c| THEME_SIZES.iter().map(move |s| (*c, *s)));
     let dirs = each().map(|(c, s)| format!("{s}x{s}/{}", c.dir())).collect::<Vec<_>>().join(",");
     let sections: String = each().map(|(c, s)| format!("[{s}x{s}/{}]\nContext={}\nSize={s}\nType=Fixed\n\n", c.dir(), c.theme_context())).collect();
-    let index = format!("[Icon Theme]\nName={name}\nComment=Application icons made with Memrium Icons\nInherits={source},hicolor\n\nDirectories={dirs}\n\n{sections}");
+    let index = format!("[Icon Theme]\nName={name}\nComment=Application icons made with Sommerso\nInherits={source},hicolor\n\nDirectories={dirs}\n\n{sections}");
     let path = out.join("index.theme");
     if std::fs::read(&path).is_ok_and(|have| have == index.as_bytes()) {
         return Ok(());
@@ -2776,7 +2776,7 @@ fn family_aliases(docs: &[IconDoc], aliases: &[Alias], links: &dyn Fn(IconContex
 /// Make the folders of every size and context in the theme folder `out`.
 fn make_dirs(out: &std::path::Path) -> Result<(), String> {
     for &size in &THEME_SIZES {
-        for c in IconContext::ALL {
+        for c in IconContext::THEMED {
             std::fs::create_dir_all(out.join(format!("{size}x{size}/{}", c.dir()))).map_err(|e| e.to_string())?;
         }
     }
@@ -3132,7 +3132,7 @@ fn prune(out: &std::path::Path, docs: &[IconDoc], aliases: &[Alias]) -> usize {
             dirs.push(live_dir(&dir));
         }
         for d in dirs {
-            for (&size, c) in THEME_SIZES.iter().flat_map(|s| IconContext::ALL.iter().map(move |c| (s, c))) {
+            for (&size, c) in THEME_SIZES.iter().flat_map(|s| IconContext::THEMED.iter().map(move |c| (s, c))) {
                 let Ok(rd) = std::fs::read_dir(d.join(format!("{size}x{size}/{}", c.dir()))) else { continue };
                 for e in rd.flatten() {
                     let p = e.path();

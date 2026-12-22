@@ -120,6 +120,10 @@ pub fn mime_of_name(name: &str) -> Option<String> {
     if let Some((_, m)) = g.literal.get(name) {
         return Some(m.clone());
     }
+    // ours, which only a system with Sommerso installed knows
+    if let Some(own) = [(".sommerso", "application/x-sommerso"), (".memicon", "application/x-memicon")].iter().find(|o| name.to_lowercase().ends_with(o.0)) {
+        return Some(own.1.into());
+    }
     // the longest ending that is known wins: `x.tar.gz` is a compressed tar, not just gzip
     let lower = name.to_lowercase();
     let mut best: Option<(usize, u32, &String)> = None;
@@ -201,6 +205,9 @@ pub fn lineage(mime: &str) -> Vec<String> {
 
 /// A short name of a type for people: "PNG image", "Rust source code"... from the database's comment, else the type.
 pub fn describe(mime: &str) -> String {
+    if matches!(mime, "application/x-sommerso" | "application/x-memicon") {
+        return "Sommerso document".into();
+    }
     for dir in mime_dirs() {
         let Some((major, minor)) = mime.split_once('/') else { break };
         if let Ok(xml) = std::fs::read_to_string(dir.join(major).join(format!("{minor}.xml"))) {
@@ -224,7 +231,8 @@ fn unescape(s: &str) -> String {
 // ---------------------------------------------------------------- the programs
 
 /// The desktop's own programs and the types they open (they ship without desktop files).
-const OWN: [(&str, &str, &str, &str, &[&str]); 4] = [
+const OWN: [(&str, &str, &str, &str, &[&str]); 5] = [
+    ("sommerso", "sommerso", "Sommerso", "memrium-icons", &["application/x-sommerso", "application/x-memicon"]),
     ("memrium_view", "memrium-view", "Memrium Pictures", "image-viewer", &["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff", "image/vnd.microsoft.icon", "image/svg+xml"]),
     ("memrium_endorphin", "memrium-endorphin", "Memrium Endorphin", "multimedia-video-player", &["audio/*", "video/*"]),
     ("memrium_archive", "memrium-archive", "Memrium Archive", "utilities-file-archiver", &["application/zip", "application/x-tar", "application/x-compressed-tar", "application/x-xz-compressed-tar", "application/x-bzip-compressed-tar", "application/x-zstd-compressed-tar", "application/gzip", "application/x-7z-compressed", "application/vnd.rar"]),

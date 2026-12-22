@@ -170,7 +170,7 @@ const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 20] = [
     ("memrium_archive", "memrium-archive", "Memrium Archive", "Archive Manager", "memrium-archive", "zip tar gz unzip extract compress pack archive 7z rar xz zstd bz2", &["Utility", "Archiving", "Compression"]),
     ("memrium_convert", "memrium-convert", "Memrium Converter", "Image Converter", "memrium-convert", "convert picture image jpg jpeg png webp bmp gif tiff ico resize quality format", &["Graphics", "Utility"]),
     ("memrium_monitor", "memrium-monitor", "Memrium Monitor", "System Monitor", "memrium-monitor", "processes tasks cpu memory ram kill task manager top htop resources network", &["System", "Monitor"]),
-    ("memrium_icons", "memrium-icons", "Memrium Icons", "Icon Composer", "memrium-icons", "icon icons composer glass vector draw svg shapes editor inkscape design theme", &["Graphics", "Utility"]),
+    ("sommerso", "sommerso", "Sommerso", "Picture and Icon Editor", "memrium-icons", "memrium icons photo picture редактор іконки icon icons composer glass vector draw svg shapes editor inkscape design theme", &["Graphics", "Utility"]),
     ("memrium_view", "memrium-view", "Memrium Pictures", "Image Viewer", "memrium-pictures", "photo image picture gallery view png jpeg", &["Graphics", "Viewer"]),
     ("memrium_packages", "memrium-packages", "Memrium Packages", "Package Browser", "memrium-packages", "packages nix nixpkgs software install store apps programs search browse", &["System", "PackageManager"]),
     ("memrium_web", "memrium-web", "Memrium Web", "Web Browser", "memrium-web", "web browser internet http https site page url wpe webkit surf", &["Network", "WebBrowser"]),

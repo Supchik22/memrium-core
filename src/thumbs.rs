@@ -90,7 +90,7 @@ pub fn square(img: image::RgbaImage) -> image::RgbaImage {
 
 /// Is `path` a saved icon document of the icon composer?
 pub fn is_memicon(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("memicon"))
+    crate::icondoc::is_document(path)
 }
 
 /// The document at `path` drawn in each of `looks`, `n` px each, side by side with a gap between (transparent). Drawn on
