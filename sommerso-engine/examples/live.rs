@@ -102,6 +102,8 @@ impl Show {
         (self.config.width, self.config.height) = (w.max(1), h.max(1));
         self.surface.configure(&self.device, &self.config);
         self.scene = scene(&self.device, &self.queue, self.config.width, self.config.height);
+        let side = self.icon.texture().width() as i32;
+        self.at = [(self.config.width as i32 - side) / 2, (self.config.height as i32 - side) / 2];
         self.moved = true;
     }
 
