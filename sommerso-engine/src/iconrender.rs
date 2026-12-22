@@ -652,6 +652,8 @@ pub struct Renderer {
     own: Option<[f32; 3]>,
     /// the icon being drawn is a folder or a file (`IconContext::is_object`): its layers are not dressed
     object: bool,
+    /// how much of the side the drawing takes (`fit_of` the document being drawn)
+    fit: f32,
     /// the colours found of icons: by all that the layers of a document are
     colours: HashMap<u64, [f32; 3]>,
     /// the SVGs of layers as they were read (None: not an SVG that can be drawn)
@@ -727,6 +729,7 @@ impl Renderer {
             quick: false,
             own: None,
             object: false,
+            fit: plate_fit(),
             colours: HashMap::new(),
             trees: HashMap::new(),
         }
@@ -814,8 +817,11 @@ impl Renderer {
         let by = self.palette();
         let style = by.clear;
         let treated = (app.is_clear() && style != ClearStyle::Colour) || app.is_tinted();
+        // (in a picture that is no icon a photo is drawn as sharp as it is; the icons keep looking as they do)
+        let photo = self.fit == 1.0;
         let key_in = |look: Option<Appearance>| {
             hash_of(&[
+                &|h| photo.hash(h),
                 &|h| layer.svg.hash(h),
                 &|h| props.fill.map(|c| c.map(|v| v.to_bits())).hash(h),
                 &|h| gradient_bits(&props.gradient).hash(h),
@@ -833,7 +839,7 @@ impl Renderer {
         let plain = match plain {
             Ok(img) => img,
             Err(plain_key) => {
-                let mut img = self.tree(layer, props).and_then(|t| svgedit::rasterize_tree(&t, n)).unwrap_or_else(|| RgbaImage::new(n, n));
+                let mut img = self.tree(layer, props).and_then(|t| photo.then(|| svgedit::rasterize_photo(&t, n)).flatten().or_else(|| svgedit::rasterize_tree(&t, n))).unwrap_or_else(|| RgbaImage::new(n, n));
                 if let Some(g) = props.gradient {
                     paint_gradient(&mut img, &g);
                 }
@@ -957,7 +963,7 @@ impl Renderer {
     /// looks recolour) is not a setting and does not come along.
     pub fn drawn_settings(&mut self, doc: &IconDoc, app: Appearance) -> (Background, Vec<(u32, Props)>) {
         self.own = None;
-        self.object = doc.context.is_object();
+        (self.object, self.fit) = (doc.context.is_object(), fit_of(doc.context));
         if self.tune.dress && !self.bare && Self::plate_is_plain(doc, app) {
             self.own = Some(self.icon_colour(doc));
         }
@@ -995,7 +1001,7 @@ impl Renderer {
     /// `render` of the look itself, whatever it is drawn from.
     fn render_as(&mut self, doc: &IconDoc, app: Appearance, n: u32) -> RgbaImage {
         self.own = None;
-        self.object = doc.context.is_object();
+        (self.object, self.fit) = (doc.context.is_object(), fit_of(doc.context));
         if self.tune.dress && !self.bare && Self::plate_is_plain(doc, app) {
             self.own = Some(self.icon_colour(doc));
         }
@@ -1110,11 +1116,28 @@ impl Renderer {
         done
     }
 
+    /// What is in the frame of the document's canvas (`Canvas`), its longer side `long` pixels. Of an icon it is `render`.
+    pub fn render_canvas(&mut self, doc: &IconDoc, app: Appearance, long: u32) -> RgbaImage {
+        /// a bigger square is drawn this big and stretched: at 4096 it takes a gigabyte
+        const MOST: f32 = 4096.0;
+        let c = doc.canvas;
+        if c.is_whole() {
+            return self.render(doc, app, long);
+        }
+        let side = (long as f32 / c.frame[2].max(c.frame[3])).round().clamp(8.0, MOST);
+        let img = self.render(doc, app, side as u32);
+        let [x, y, w, h] = c.frame.map(|v| (v * side).round() as u32);
+        let part = image::imageops::crop_imm(&img, x, y, w.max(1), h.max(1)).to_image();
+        let [w, h] = c.pixels(long);
+        if part.dimensions() == (w, h) { part } else { image::imageops::resize(&part, w, h, image::imageops::FilterType::CatmullRom) }
+    }
+
     /// `render` on the processor.
     pub fn render_cpu(&mut self, doc: &IconDoc, app: Appearance, n: u32) -> RgbaImage {
         let _cores = Cores::all(self.all_cores);
         let nn = n as usize;
-        let fit = plate_fit();
+        let fit = fit_of(doc.context);
+        self.fit = fit;
         let bg = self.plate_for(doc, app);
         let mask = (bg.shape != Shape::None).then(|| self.mask(bg.shape, n));
         let mask = mask.as_deref().map(|m| &m[..]);
@@ -1172,7 +1195,7 @@ impl Renderer {
     }
 
     fn draw_nodes(&mut self, doc: &IconDoc, app: Appearance, mut accum: Buf, mask: Option<&[f32]>) -> RgbaImage {
-        let fit = plate_fit();
+        let fit = fit_of(doc.context);
 
         for node in &doc.nodes {
             self.draw_node(node, app, &mut accum, Place { scale: fit, off: [0.0, 0.0] }, mask);
@@ -1260,7 +1283,7 @@ impl Renderer {
         let samples = if self.draft { self.draft_samples.min(Renderer::full_samples(n)) } else if self.quick { 1 } else { Renderer::full_samples(n) };
         // (with the layer's glass on, the shadow is the glass's)
         let shadow = !p.glass.enabled && self.solid_shadow(p) > 0.0;
-        Some((s, solid::View { centre, unit: nf * k * 0.43, samples, plate: [nf * PLATE_MARGIN, nf * (1.0 - PLATE_MARGIN)], card: !self.cpu && !cfg!(test), shadow }))
+        Some((s, solid::View { centre, unit: nf * k * 0.43, samples, plate: if self.fit == 1.0 { [0.0, nf] } else { [nf * PLATE_MARGIN, nf * (1.0 - PLATE_MARGIN)] }, card: !self.cpu && !cfg!(test), shadow }))
     }
 
     /// How dark the shadow a 3D object casts itself is (the glass tuning's shadow is for flat layers: an object's own only
@@ -1352,7 +1375,7 @@ impl Renderer {
         if !path(&doc.nodes, id, &mut chain) {
             return None;
         }
-        let fit = plate_fit();
+        let fit = fit_of(doc.context);
         // from the layer up: the layer's own placement first, then each group's
         let (mut s, mut o, mut shown) = (1.0f32, [0.0f32, 0.0f32], true);
         for (k, n) in chain.iter().rev().enumerate() {
@@ -1480,6 +1503,11 @@ pub const PLATE_MARGIN: f32 = 0.04;
 /// How much of the side of a picture the plate takes.
 pub fn plate_fit() -> f32 {
     1.0 - 2.0 * PLATE_MARGIN
+}
+
+/// How much of the side a document of this kind takes: all of it when it is a picture and no icon, which needs no border.
+pub fn fit_of(context: IconContext) -> f32 {
+    if context == IconContext::Picture { 1.0 } else { plate_fit() }
 }
 
 /// The plate of every icon in the dark look.

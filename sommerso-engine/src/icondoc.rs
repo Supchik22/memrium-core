@@ -825,6 +825,78 @@ impl Node {
     }
 }
 
+/// Which part of the square a document is drawn in is the picture, and how many pixels it has. An icon is the whole square.
+/// Nothing is cut away by it: a layer that reaches out of the frame is whole when the frame is made bigger again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    /// the picture at its own size, in pixels
+    pub size: [u32; 2],
+    /// left, top, width and height of it in the square, whose side is 1
+    pub frame: [f32; 4],
+}
+
+impl Canvas {
+    /// The whole square.
+    pub const WHOLE: Canvas = Canvas { size: [512, 512], frame: [0.0, 0.0, 1.0, 1.0] };
+    /// The most pixels a side.
+    pub const MOST: u32 = 8192;
+
+    /// A picture of that many pixels in the middle of the square, its longer side as long as the square's.
+    pub fn of(w: u32, h: u32) -> Canvas {
+        let size = [w, h].map(|v| v.clamp(1, Canvas::MOST));
+        let m = size[0].max(size[1]);
+        // (it begins on a whole pixel, or a picture drawn at its own size would be blurred by the half of one)
+        let at = size.map(|v| ((m - v) / 2) as f32 / m as f32);
+        Canvas { size, frame: [at[0], at[1], size[0] as f32 / m as f32, size[1] as f32 / m as f32] }
+    }
+
+    /// Whether nothing of the square is outside.
+    pub fn is_whole(&self) -> bool {
+        self.frame == Canvas::WHOLE.frame
+    }
+
+    /// Whether it can be drawn: some pixels, and a frame inside the square.
+    pub fn is_sound(&self) -> bool {
+        let [x, y, w, h] = self.frame;
+        self.size.iter().all(|s| (1..=Canvas::MOST).contains(s)) && x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= 1.0 + 1e-4 && y + h <= 1.0 + 1e-4
+    }
+
+    /// The side of the whole square in pixels when the picture has its own size.
+    pub fn side(&self) -> f32 {
+        let k = if self.size[0] >= self.size[1] { 0 } else { 1 };
+        self.size[k] as f32 / self.frame[2 + k]
+    }
+
+    /// The same square with another frame, put on whole pixels, where the square has `side` of them.
+    pub fn framed(frame: [f32; 4], side: f32) -> Canvas {
+        let [x, y, w, h] = frame.map(|v| (v * side).round());
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        Canvas { size: [w as u32, h as u32].map(|v| v.clamp(1, Canvas::MOST)), frame: [x / side, y / side, (w / side).min(1.0 - x / side), (h / side).min(1.0 - y / side)] }
+    }
+
+    /// Its pixels when the longer side has `long`.
+    pub fn pixels(&self, long: u32) -> [u32; 2] {
+        let m = self.size[0].max(self.size[1]) as f32;
+        self.size.map(|v| ((v as f32 * long as f32 / m).round() as u32).max(1))
+    }
+
+    /// Where the picture is when the square is `r`.
+    pub fn within(&self, r: [f32; 4]) -> [f32; 4] {
+        let [x, y, w, h] = self.frame;
+        [r[0] + x * r[2], r[1] + y * r[3], w * r[2], h * r[3]]
+    }
+
+    /// Where the square is when the picture is as big as `r` lets it be, in its middle.
+    pub fn around(&self, r: [f32; 4]) -> [f32; 4] {
+        if self.is_whole() && r[2] == r[3] {
+            return r;
+        }
+        let [x, y, w, h] = self.frame;
+        let side = (r[2] / w).min(r[3] / h);
+        [r[0] + r[2] / 2.0 - (x + w / 2.0) * side, r[1] + r[3] / 2.0 - (y + h / 2.0) * side, side, side]
+    }
+}
+
 /// The whole document. Layers are stored back to front (the last one is on top).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IconDoc {
@@ -842,6 +914,8 @@ pub struct IconDoc {
     pub bases: [Base; 6],
     /// a program's icon, or a folder or a kind of file (no plate; written into `places` / `mimetypes` of the themes)
     pub context: IconContext,
+    /// the part of the square that is the picture
+    pub canvas: Canvas,
     /// the number the next new node gets (`fresh_id`)
     pub next_id: u32,
 }
@@ -885,7 +959,7 @@ const NO_ICON_TINT: [f32; 3] = [0.42, 0.34, 0.80];
 impl IconDoc {
     /// An empty document.
     pub fn new(name: &str) -> IconDoc {
-        IconDoc { name: name.to_string(), background: Variants::new(Background::default()), nodes: Vec::new(), margin: 0.05, icon_tint: None, bases: [Base::Own; 6], context: IconContext::App, next_id: 1 }
+        IconDoc { name: name.to_string(), background: Variants::new(Background::default()), nodes: Vec::new(), margin: 0.05, icon_tint: None, bases: [Base::Own; 6], context: IconContext::App, canvas: Canvas::WHOLE, next_id: 1 }
     }
 
     /// The look that really draws look `look` (and whether it is tinted in the colour of the icon): the look itself, or
@@ -1549,7 +1623,7 @@ pub fn decode(bytes: &[u8]) -> Result<IconDoc, Error> {
     if r.at != raw.len() {
         return Err(Error::Damaged("the file has extra data at the end".into()));
     }
-    Ok(IconDoc { name, background, nodes, margin, icon_tint, bases, context, next_id })
+    Ok(IconDoc { name, background, nodes, margin, icon_tint, bases, context, canvas: Canvas::WHOLE, next_id })
 }
 
 /// Writes the document, as `.sommerso` or `.memicon` by the name of the file. A crash never leaves half a file.
@@ -1560,7 +1634,13 @@ pub fn save(path: &Path, doc: &IconDoc) -> Result<(), Error> {
     // written next to the file first, so that a crash never leaves half a file
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
-    let bytes = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::sommerso::EXTENSION)) { crate::sommerso::encode(doc)? } else { encode(doc) };
+    let bytes = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::sommerso::EXTENSION)) {
+        crate::sommerso::encode(doc)?
+    } else if doc.canvas.is_whole() {
+        encode(doc)
+    } else {
+        return Err(Error::Unsupported("a .memicon file is always a square: save it as .sommerso".into()));
+    };
     std::fs::write(&tmp, bytes)?;
     Ok(std::fs::rename(&tmp, path)?)
 }

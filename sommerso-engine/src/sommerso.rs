@@ -12,7 +12,7 @@
 //! so a newer version reads the older files; a file of a newer version is refused, for saving it would lose what is new.
 
 use crate::error::{damaged, Error};
-use crate::icondoc::{Background, Base, Group, IconContext, IconDoc, Kind, Layer, Node, Props, Variants};
+use crate::icondoc::{Background, Base, Canvas, Group, IconContext, IconDoc, Kind, Layer, Node, Props, Variants};
 use crate::solid::Solid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ use std::io::{Cursor, Read, Write};
 pub const MIME: &str = "application/x-sommerso";
 /// What its file's name ends in.
 pub const EXTENSION: &str = "sommerso";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Nothing in the archive may unpack to more than this, nor may all of it together.
 const MOST: u64 = 256 << 20;
 
@@ -33,6 +33,9 @@ struct File {
     #[serde(default)]
     generator: String,
     canvas: [u32; 2],
+    /// the part of the square that is the picture (`Canvas::frame`); not written when it is in the middle, as big as it can be
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<[f32; 4]>,
     name: String,
     #[serde(default)]
     kind: IconContext,
@@ -171,9 +174,11 @@ pub fn encode(doc: &IconDoc) -> Result<Vec<u8>, Error> {
     let mut assets = Assets::default();
     let layers = doc.nodes.iter().map(|n| assets.item(n)).collect();
     let file = File {
-        version: VERSION,
+        // (a program that knows only squares can still read those)
+        version: if doc.canvas == Canvas::WHOLE { 1 } else { VERSION },
         generator: concat!("Sommerso ", env!("CARGO_PKG_VERSION")).into(),
-        canvas: [512, 512],
+        canvas: doc.canvas.size,
+        frame: (Canvas::of(doc.canvas.size[0], doc.canvas.size[1]) != doc.canvas).then_some(doc.canvas.frame),
         name: doc.name.clone(),
         kind: doc.context,
         margin: doc.margin,
@@ -292,11 +297,12 @@ pub fn decode(bytes: &[u8]) -> Result<IconDoc, Error> {
         return Err(Error::Newer);
     }
     let f: File = serde_json::from_slice(&json).map_err(bad)?;
-    if f.canvas != [512, 512] {
-        return Err(Error::Unsupported(format!("a canvas of {} by {} is not supported yet", f.canvas[0], f.canvas[1])));
+    let canvas = f.frame.map_or_else(|| Canvas::of(f.canvas[0], f.canvas[1]), |frame| Canvas { size: f.canvas, frame });
+    if canvas.size != f.canvas || !canvas.is_sound() {
+        return Err(damaged(format!("a canvas of {} by {} cannot be drawn", f.canvas[0], f.canvas[1])));
     }
     let nodes = f.layers.into_iter().map(|i| src.node(i, 0)).collect::<Result<Vec<_>, _>>()?;
-    Ok(IconDoc { name: f.name, background: f.background, nodes, margin: f.margin, icon_tint: f.tint, bases: f.bases.map_or([Base::Own; 6], |b| b.map(Base::from_code)), context: f.kind, next_id: f.next_id })
+    Ok(IconDoc { name: f.name, background: f.background, nodes, margin: f.margin, icon_tint: f.tint, bases: f.bases.map_or([Base::Own; 6], |b| b.map(Base::from_code)), context: f.kind, canvas, next_id: f.next_id })
 }
 
 #[cfg(test)]
@@ -345,6 +351,28 @@ mod tests {
     }
 
     #[test]
+    fn a_cropped_canvas_comes_back_and_a_square_is_written_as_before() {
+        let head = |d: &IconDoc| {
+            let mut s = String::new();
+            let bytes = encode(d).unwrap();
+            zip::ZipArchive::new(Cursor::new(&bytes[..])).unwrap().by_name("document.json").unwrap().read_to_string(&mut s).unwrap();
+            serde_json::from_str::<serde_json::Value>(&s).unwrap()
+        };
+        let mut d = sample();
+        assert!(head(&d)["version"] == 1 && head(&d).get("frame").is_none());
+        for (canvas, framed) in [(Canvas::of(1920, 1080), false), (Canvas::framed([0.25, 0.1, 0.3, 0.6], 1000.0), true)] {
+            d.canvas = canvas;
+            assert_eq!(head(&d)["version"], 2);
+            assert_eq!(head(&d).get("frame").is_some(), framed);
+            assert_eq!(decode(&encode(&d).unwrap()).unwrap(), d);
+        }
+        for bad in [[0.5, 0.0, 0.6, 1.0], [0.0, 0.0, 0.0, 1.0], [-0.1, 0.0, 0.5, 0.5]] {
+            d.canvas.frame = bad;
+            assert!(decode(&encode(&d).unwrap()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn what_is_broken_or_newer_is_refused() {
         let bytes = encode(&sample()).unwrap();
         for n in [0, 10, 60, bytes.len() / 2, bytes.len() - 1] {
@@ -359,7 +387,7 @@ mod tests {
             z.write_all(json.as_bytes()).unwrap();
             decode(&z.finish().unwrap().into_inner())
         };
-        assert!(with("{\"version\":2}").unwrap_err().to_string().contains("newer"));
+        assert!(with("{\"version\":3}").unwrap_err().to_string().contains("newer"));
         assert!(with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":2,\"background\":{},\"layers\":[{\"id\":1,\"name\":\"a\",\"drawing\":\"../x.svg\",\"props\":{}}]}").unwrap_err().to_string().contains("missing"));
         let small = with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":1,\"background\":{},\"layers\":[]}").unwrap();
         assert_eq!(small.background, IconDoc::new("x").background, "what is not said has its default");

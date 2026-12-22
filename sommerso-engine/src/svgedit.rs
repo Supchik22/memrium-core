@@ -318,6 +318,58 @@ pub fn rasterize_tree(tree: &resvg::usvg::Tree, px: u32) -> Option<RgbaImage> {
     Some(img)
 }
 
+/// A drawing that is one photo and nothing else, in a square of `px` pixels: at its own size pixel for pixel, else made
+/// smaller or bigger sharply (what `rasterize_tree` draws it with blurs it, whatever its size). `None` for other drawings.
+pub fn rasterize_photo(tree: &resvg::usvg::Tree, px: u32) -> Option<RgbaImage> {
+    use image::imageops;
+    use resvg::usvg::{BlendMode, Group, ImageKind, Node};
+    fn only(g: &Group) -> Option<&resvg::usvg::Image> {
+        let plain = g.opacity().get() == 1.0 && g.blend_mode() == BlendMode::Normal && g.clip_path().is_none() && g.mask().is_none() && g.filters().is_empty();
+        match g.children() {
+            [Node::Image(i)] if plain && i.is_visible() => Some(i),
+            [Node::Group(g)] if plain => only(g),
+            _ => None,
+        }
+    }
+    let photo = only(tree.root())?;
+    let t = photo.abs_transform();
+    if t.kx != 0.0 || t.ky != 0.0 || t.sx <= 0.0 || t.sy <= 0.0 || tree.size().width() != tree.size().height() {
+        return None;
+    }
+    let bytes = match photo.kind() {
+        ImageKind::PNG(b) | ImageKind::JPEG(b) | ImageKind::WEBP(b) | ImageKind::GIF(b) => b,
+        ImageKind::SVG(_) => return None,
+    };
+    let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let k = px as f32 / tree.size().width();
+    let w = ((img.width() as f32 * t.sx * k).round() as u32).max(1);
+    let h = ((img.height() as f32 * t.sy * k).round() as u32).max(1);
+    // (a small part of a huge one is not worth the memory)
+    if w > 2 * px || h > 2 * px {
+        return None;
+    }
+    if img.dimensions() != (w, h) {
+        // (weighed by the alpha, or the colour of what is not seen would come out at the edges)
+        let clear = img.pixels().any(|p| p[3] != 255);
+        if clear {
+            for p in img.pixels_mut() {
+                let a = p[3] as u32;
+                (0..3).for_each(|i| p[i] = ((p[i] as u32 * a + 127) / 255) as u8);
+            }
+        }
+        img = imageops::resize(&img, w, h, imageops::FilterType::CatmullRom);
+        if clear {
+            for p in img.pixels_mut().filter(|p| p[3] != 0) {
+                let a = p[3] as u32;
+                (0..3).for_each(|i| p[i] = ((p[i] as u32 * 255 + a / 2) / a).min(255) as u8);
+            }
+        }
+    }
+    let mut out = RgbaImage::new(px, px);
+    imageops::replace(&mut out, &img, (t.tx * k).round() as i64, (t.ty * k).round() as i64);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

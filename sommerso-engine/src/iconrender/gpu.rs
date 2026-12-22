@@ -896,7 +896,7 @@ pub(super) fn write(r: &mut Renderer, g: &Gpu, job: &mut Job, doc: &IconDoc, app
     job.layer_rows = Some([0.0, 1.0]);
     job.rooms.push(room);
     job.ops.push(Vec::new());
-    let fit = plate_fit();
+    let fit = fit_of(doc.context);
     let bg = r.plate_for(doc, app);
     if bg.shape != Shape::None {
         let mask = r.mask(bg.shape, n);
