@@ -455,6 +455,64 @@ fn blur_row_a(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id)
     }
 }
 
+// ... and for those of more than 256: a thread takes a strip of pixels, sums the whole box of the first only and from there adds
+// what comes into it and takes off what leaves it; and a group takes as many rows as fit in its memory, so that they are written
+// side by side. (Either alone was no faster on an RTX 3050; both take 60% of the time at 1024 pixels.)
+@compute @workgroup_size(256, 1, 1)
+fn blur_strip_a(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) w: vec3<u32>) {
+    z = w.z;
+    let n = ps[z].n;
+    let r = ps[z].r;
+    let q = clamp(2048u / n, 1u, 16u);
+    let y0 = w.x * q;
+    if y0 >= n { return; }
+    let rows = min(q, n - y0);
+    let all = rows * n;
+    let strip = max((n * q) / 256u, 1u);
+    let norm = 1.0 / f32(2u * r + 1u);
+    let src = ps[z].abase + ps[z].src * n * n + y0 * n;
+    for (var i = l.x; i < all; i += 256u) {
+        row_c[i] = alphas[src + i];
+    }
+    workgroupBarrier();
+    for (var pass_ = 0u; pass_ < 3u; pass_++) {
+        for (var from_ = l.x * strip; from_ < all; from_ += 256u * strip) {
+            var sum = 0.0;
+            for (var i = from_; i < min(from_ + strip, all); i++) {
+                let x = i % n;
+                if pass_ == 1u {
+                    if i == from_ || x == 0u {
+                        sum = 0.0;
+                        for (var j = max(x, r) - r; j <= min(x + r, n - 1u); j++) {
+                            sum += row_d[i - x + j];
+                        }
+                    }
+                    row_c[i] = max(sum * norm, 0.0);
+                    if x + r + 1u < n { sum += row_d[i + r + 1u]; }
+                    if x >= r { sum -= row_d[i - r]; }
+                } else {
+                    if i == from_ || x == 0u {
+                        sum = 0.0;
+                        for (var j = max(x, r) - r; j <= min(x + r, n - 1u); j++) {
+                            sum += row_c[i - x + j];
+                        }
+                    }
+                    row_d[i] = max(sum * norm, 0.0);
+                    if x + r + 1u < n { sum += row_c[i + r + 1u]; }
+                    if x >= r { sum -= row_c[i - r]; }
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+    let dst = ps[z].abase + ps[z].dst * n * n + y0;
+    for (var i = l.x; i < all; i += 256u) {
+        let x = i / rows;
+        let y = i % rows;
+        alphas[dst + x * n + y] = row_d[y * n + x];
+    }
+}
+
 // the slope of the blurred shape (in .w of src): which way the edge faces and how steep the glass is there
 @compute @workgroup_size(8, 8)
 fn hill(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -793,7 +851,8 @@ fn pack(@builtin(global_invocation_id) g: vec3<u32>) {
         c = vec3<u32>(glass_edge(vec3<f32>(c), g.x, g.y));
     }
     let al = u32(floor(a * 255.0 + 0.5));
-    outp[ps[z].data_off + i] = c.x | (c.y << 8u) | (c.z << 16u) | (al << 24u);
+    // (`m`: the length of a row, when it is not the picture's own)
+    outp[ps[z].data_off + g.y * select(ps[z].n, ps[z].m, ps[z].m != 0u) + g.x] = c.x | (c.y << 8u) | (c.z << 16u) | (al << 24u);
 }
 
 // ------------------------------------------------------------------------------------------ 3D objects (solid/trace.rs)

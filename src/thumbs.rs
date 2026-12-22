@@ -101,7 +101,7 @@ pub fn memicon_looks(path: &Path, looks: &[crate::icondoc::Appearance], n: u32) 
         static RENDERER: RefCell<crate::iconrender::Renderer> = RefCell::new({
             let mut r = crate::iconrender::Renderer::new();
             r.cpu = true;
-            r.tune = crate::iconrender::GlassTune::load();
+            r.tune = crate::iconrender::load_tune();
             r
         });
     }

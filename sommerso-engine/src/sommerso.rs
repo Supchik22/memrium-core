@@ -11,13 +11,16 @@
 //! What is used twice is kept once. A look holds only what it changes. What a document does not say has the default value,
 //! so a newer version reads the older files; a file of a newer version is refused, for saving it would lose what is new.
 
+use crate::error::{damaged, Error};
 use crate::icondoc::{Background, Base, Group, IconContext, IconDoc, Kind, Layer, Node, Props, Variants};
 use crate::solid::Solid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
+/// The MIME type of a document.
 pub const MIME: &str = "application/x-sommerso";
+/// What its file's name ends in.
 pub const EXTENSION: &str = "sommerso";
 const VERSION: u32 = 1;
 /// Nothing in the archive may unpack to more than this, nor may all of it together.
@@ -59,6 +62,7 @@ struct Item {
     props: Variants<Props>,
 }
 
+/// Whether the bytes are a document of this format.
 pub fn is_sommerso(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04") && bytes.get(30..38 + MIME.len()) == Some([b"mimetype", MIME.as_bytes()].concat().as_slice())
 }
@@ -67,6 +71,7 @@ pub fn is_sommerso(bytes: &[u8]) -> bool {
 
 const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Base 64, as data addresses have it.
 pub fn to_base64(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -161,7 +166,8 @@ impl Assets {
 
 const PICTURES: [(&str, &str); 4] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif")];
 
-pub fn encode(doc: &IconDoc) -> Result<Vec<u8>, String> {
+/// The document as the bytes of a `.sommerso` file. The same document is always the same bytes.
+pub fn encode(doc: &IconDoc) -> Result<Vec<u8>, Error> {
     let mut assets = Assets::default();
     let layers = doc.nodes.iter().map(|n| assets.item(n)).collect();
     let file = File {
@@ -177,21 +183,21 @@ pub fn encode(doc: &IconDoc) -> Result<Vec<u8>, String> {
         layers,
         next_id: doc.next_id,
     };
-    let json = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(&file).map_err(|e| damaged(e.to_string()))?;
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut put = |name: &str, data: &[u8], packed: bool| -> Result<(), String> {
+    let mut put = |name: &str, data: &[u8], packed: bool| -> Result<(), Error> {
         let how = if packed { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
         // (no dates: the same document is the same file)
         let opts = zip::write::SimpleFileOptions::default().compression_method(how).last_modified_time(zip::DateTime::default());
-        zip.start_file(name, opts).map_err(|e| e.to_string())?;
-        zip.write_all(data).map_err(|e| e.to_string())
+        zip.start_file(name, opts).map_err(|e| damaged(e.to_string()))?;
+        Ok(zip.write_all(data)?)
     };
     put("mimetype", MIME.as_bytes(), false)?;
     put("document.json", &json, true)?;
     for (name, data) in &assets.0 {
         put(&format!("assets/{name}"), data, !PICTURES.iter().any(|p| name.ends_with(p.1)))?;
     }
-    zip.finish().map(Cursor::into_inner).map_err(|e| e.to_string())
+    zip.finish().map(Cursor::into_inner).map_err(|e| damaged(e.to_string()))
 }
 
 // ------------------------------------------------------------------------------------------------------------- reading
@@ -204,33 +210,33 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    fn bytes(&mut self, name: &str) -> Result<Vec<u8>, String> {
-        let f = self.zip.by_name(name).map_err(|_| format!("the file is damaged: {name} is missing"))?;
+    fn bytes(&mut self, name: &str) -> Result<Vec<u8>, Error> {
+        let f = self.zip.by_name(name).map_err(|_| damaged(format!("the file is damaged: {name} is missing")))?;
         let mut out = Vec::new();
-        f.take(self.left + 1).read_to_end(&mut out).map_err(|e| format!("the file is damaged ({name}: {e})"))?;
-        self.left = self.left.checked_sub(out.len() as u64).ok_or("the document is too big")?;
+        f.take(self.left + 1).read_to_end(&mut out).map_err(|e| damaged(format!("the file is damaged ({name}: {e})")))?;
+        self.left = self.left.checked_sub(out.len() as u64).ok_or_else(|| Error::TooBig("the document is too big".into()))?;
         Ok(out)
     }
 
-    fn asset(&mut self, name: &str) -> Result<String, String> {
+    fn asset(&mut self, name: &str) -> Result<String, Error> {
         if let Some(d) = self.drawings.get(name) {
             return Ok(d.clone());
         }
-        let text = String::from_utf8(self.bytes(&format!("assets/{name}"))?).map_err(|_| format!("the file is damaged: {name} is not text"))?;
+        let text = String::from_utf8(self.bytes(&format!("assets/{name}"))?).map_err(|_| damaged(format!("the file is damaged: {name} is not text")))?;
         let whole = if let Some(json) = name.strip_suffix(".json").map(|_| &text) {
-            let s: Solid = serde_json::from_str(json).map_err(|e| format!("the 3D object {name} cannot be read: {e}"))?;
+            let s: Solid = serde_json::from_str(json).map_err(|e| damaged(format!("the 3D object {name} cannot be read: {e}")))?;
             s.to_svg()
         } else {
             self.with_pictures(&text)?
         };
         // (as many times as a drawing is used, so much room it takes)
-        self.left = self.left.checked_sub(whole.len() as u64).ok_or("the document is too big")?;
+        self.left = self.left.checked_sub(whole.len() as u64).ok_or_else(|| Error::TooBig("the document is too big".into()))?;
         self.drawings.insert(name.into(), whole.clone());
         Ok(whole)
     }
 
     /// The pictures put back into the drawing they are in.
-    fn with_pictures(&mut self, text: &str) -> Result<String, String> {
+    fn with_pictures(&mut self, text: &str) -> Result<String, Error> {
         let mut names: Vec<(String, &str)> = Vec::new();
         for (mime, ext) in PICTURES {
             let dot = format!(".{ext}\"");
@@ -248,45 +254,46 @@ impl Source<'_> {
             let data = self.bytes(&format!("assets/{name}"))?;
             out = out.replace(&format!("\"{name}\""), &format!("\"data:{mime};base64,{}\"", to_base64(&data)));
             if out.len() as u64 > MOST {
-                return Err("the document is too big".into());
+                return Err(Error::TooBig("the document is too big".into()));
             }
         }
         Ok(out)
     }
 
-    fn node(&mut self, item: Item, depth: u32) -> Result<Node, String> {
+    fn node(&mut self, item: Item, depth: u32) -> Result<Node, Error> {
         if depth > 64 {
-            return Err("groups are nested too deeply".into());
+            return Err(Error::TooBig("groups are nested too deeply".into()));
         }
         let kind = match (item.layers, item.drawing.or(item.solid)) {
             (Some(l), _) => Kind::Group(Group { children: l.into_iter().map(|i| self.node(i, depth + 1)).collect::<Result<_, _>>()?, props: item.props }),
             (None, Some(name)) => Kind::Layer(Layer { svg: self.asset(&name)?, props: item.props }),
-            (None, None) => return Err(format!("the layer {} has no drawing", item.name)),
+            (None, None) => return Err(Error::Damaged(format!("the layer {} has no drawing", item.name))),
         };
         Ok(Node { id: item.id, name: item.name, kind })
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<IconDoc, String> {
+/// The document in the bytes of a `.sommerso` file.
+pub fn decode(bytes: &[u8]) -> Result<IconDoc, Error> {
     // (one packed again by another program, its files in another order, is as good)
-    let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("the file is damaged: {e}"))?;
+    let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| damaged(format!("the file is damaged: {e}")))?;
     let mut src = Source { zip, left: MOST, drawings: BTreeMap::new() };
     if src.zip.index_for_name("document.json").is_none() {
-        return Err("this is not a Sommerso document".into());
+        return Err(Error::Foreign("this is not a Sommerso document".into()));
     }
     let json = src.bytes("document.json")?;
     #[derive(Deserialize)]
     struct Head {
         version: u32,
     }
-    let bad = |e: serde_json::Error| format!("document.json cannot be read: {e}");
+    let bad = |e: serde_json::Error| damaged(format!("document.json cannot be read: {e}"));
     let head: Head = serde_json::from_slice(&json).map_err(bad)?;
     if head.version > VERSION {
-        return Err("this document was made by a newer Sommerso".into());
+        return Err(Error::Newer);
     }
     let f: File = serde_json::from_slice(&json).map_err(bad)?;
     if f.canvas != [512, 512] {
-        return Err(format!("a canvas of {} by {} is not supported yet", f.canvas[0], f.canvas[1]));
+        return Err(Error::Unsupported(format!("a canvas of {} by {} is not supported yet", f.canvas[0], f.canvas[1])));
     }
     let nodes = f.layers.into_iter().map(|i| src.node(i, 0)).collect::<Result<Vec<_>, _>>()?;
     Ok(IconDoc { name: f.name, background: f.background, nodes, margin: f.margin, icon_tint: f.tint, bases: f.bases.map_or([Base::Own; 6], |b| b.map(Base::from_code)), context: f.kind, next_id: f.next_id })
@@ -352,8 +359,8 @@ mod tests {
             z.write_all(json.as_bytes()).unwrap();
             decode(&z.finish().unwrap().into_inner())
         };
-        assert!(with("{\"version\":2}").unwrap_err().contains("newer"));
-        assert!(with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":2,\"background\":{},\"layers\":[{\"id\":1,\"name\":\"a\",\"drawing\":\"../x.svg\",\"props\":{}}]}").unwrap_err().contains("missing"));
+        assert!(with("{\"version\":2}").unwrap_err().to_string().contains("newer"));
+        assert!(with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":2,\"background\":{},\"layers\":[{\"id\":1,\"name\":\"a\",\"drawing\":\"../x.svg\",\"props\":{}}]}").unwrap_err().to_string().contains("missing"));
         let small = with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":1,\"background\":{},\"layers\":[]}").unwrap();
         assert_eq!(small.background, IconDoc::new("x").background, "what is not said has its default");
     }

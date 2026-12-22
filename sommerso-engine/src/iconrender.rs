@@ -10,8 +10,16 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-mod gpu;
-pub use gpu::card_only_when;
+pub(crate) mod gpu;
+mod looks;
+mod tune;
+
+pub use looks::{Palette, DEFAULT_TINT, TRANSLUCENT_FADE};
+pub use tune::*;
+
+use crate::engine::{Engine, Stop};
+use crate::error::Error;
+use looks::{is_black_plate, treat};
 
 /// Where the time of drawing goes, in nanoseconds: the layers' SVGs, getting a render ready for the card, the card's work,
 /// the processor's `composite`. Read by examples/icon_bench.
@@ -102,15 +110,19 @@ impl std::ops::Drop for Plane {
 /// A square picture of floats, premultiplied: planes r, g, b, a.
 #[derive(Clone)]
 pub struct Buf {
+    /// its side in pixels
     pub n: usize,
+    /// red, green, blue and alpha, premultiplied
     pub c: [Plane; 4],
 }
 
 impl Buf {
+    /// An empty one.
     pub fn new(n: usize) -> Buf {
         Buf { n, c: [0; 4].map(|_| Plane::filled(n * n, 0.0)) }
     }
 
+    /// Of a picture with straight alpha.
     pub fn from_image(img: &RgbaImage) -> Buf {
         let n = img.width() as usize;
         let mut b = Buf::new(n);
@@ -124,6 +136,7 @@ impl Buf {
         b
     }
 
+    /// With straight alpha again.
     pub fn to_image(&self) -> RgbaImage {
         let mut img = RgbaImage::new(self.n as u32, self.n as u32);
         for (i, p) in img.pixels_mut().enumerate() {
@@ -133,10 +146,6 @@ impl Buf {
             *p = Rgba([un(self.c[0][i]), un(self.c[1][i]), un(self.c[2][i]), (a * 255.0 + 0.5) as u8]);
         }
         img
-    }
-
-    fn alpha(&self) -> &[f32] {
-        &self.c[3]
     }
 
     /// `sample` of one plane.
@@ -356,9 +365,20 @@ thread_local! {
     static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Lets the passes over the pictures drawn on this thread take all the cores (see `WIDE`).
-pub fn use_all_cores(on: bool) {
-    WIDE.with(|w| w.set(on));
+/// While it lives, the passes over the pictures drawn on this thread may take all the cores (or not): `Renderer::all_cores`
+/// for as long as that renderer draws.
+struct Cores(bool);
+
+impl Cores {
+    fn all(on: bool) -> Cores {
+        Cores(WIDE.with(|w| w.replace(on)))
+    }
+}
+
+impl std::ops::Drop for Cores {
+    fn drop(&mut self) {
+        WIDE.with(|w| w.set(self.0));
+    }
 }
 
 /// The threads for a pass over `pixels` pixels: 1 when it is small or the cores are not to be taken.
@@ -550,9 +570,13 @@ fn hash_of(parts: &[&dyn Fn(&mut std::collections::hash_map::DefaultHasher)]) ->
 /// `tint` instead of the accent.
 #[derive(Clone, Copy, Debug)]
 pub struct Want {
+    /// the look
     pub look: Appearance,
+    /// without its plate (`Renderer::bare`)
     pub bare: bool,
+    /// the side in pixels
     pub n: u32,
+    /// the colour of a tinted look, when not the renderer's own
     pub tint: Option<[f32; 3]>,
 }
 
@@ -563,17 +587,24 @@ struct Gather {
     pictures: Vec<Gathered>,
 }
 
-/// The glass edge to put on a picture (`edge_glow`): the plate's mask, how much, where the light is.
-type Edge = (Arc<Vec<f32>>, f32, (f32, f32));
-
 enum Gathered {
     /// the next picture of the job
     Card,
     Done(RgbaImage),
 }
 
-#[derive(Default)]
+/// Draws documents. It keeps the rasters of layers, so that changing a setting does not draw the SVGs again.
 pub struct Renderer {
+    engine: Engine,
+    /// the colour of the tinted looks
+    pub tint: [f32; 3],
+    /// the darkest parts of a picture go deeper than the plate in the light tinted look (`Palette::sharp`)
+    pub sharp_tint: bool,
+    /// a picture may take all the cores: only where one is drawn at a time and someone waits for it (an editor's preview);
+    /// many pictures, each on a thread of its own, are not helped
+    pub all_cores: bool,
+    /// lets another thread give up the careful pictures this one draws; without it they are always finished
+    pub stop: Option<Stop>,
     rasters: HashMap<(u64, u32), Arc<RgbaImage>>,
     /// the flat version: every glass is replaced by a very plain one (a faint edge light and a small shadow)
     pub flat: bool,
@@ -589,12 +620,14 @@ pub struct Renderer {
     /// draw on the processor whenever the graphics card is busy with another thread's picture, instead of waiting for it
     /// (the threads of a theme build: the card draws one picture at a time, and the cores would stand idle meanwhile)
     pub share_card: bool,
-    /// draw the tinted looks in this colour instead of the shell's accent (the look that tints each icon by its own colour)
+    /// draw the tinted looks in this colour instead of `tint` (the look that tints each icon by its own colour)
     pub tint_override: Option<[f32; 3]>,
     /// the tinted looks take the colour of each icon instead of the accent (drawn by `render`, which finds that colour)
     pub tint_by_icon: bool,
     /// the pictures `render_many` is gathering: `render` leaves them here instead of drawing them
     gather: Option<Gather>,
+    /// where on the card the next picture is to be left (`live`)
+    pub(crate) target: Option<crate::live::Target>,
     /// the coverage of the plate's shape: (shape, size, corner)
     masks: HashMap<(u8, u32, u32), Arc<Vec<f32>>>,
     /// the wallpaper last resized, and what it was made of
@@ -637,326 +670,6 @@ struct PlateKey {
     tune: GlassTune,
 }
 
-/// How strong all the glass of every icon is: a factor for each part of the glass, 1 leaves the settings as they are.
-/// It is kept in the user's config, so the editor, the theme build and the next session draw the same.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassTune {
-    pub specular: f32,
-    pub blur: f32,
-    pub refraction: f32,
-    pub translucency: f32,
-    pub shadow: f32,
-    /// where the light comes from, in degrees (231 is the top left)
-    pub light: f32,
-    /// factors for how far the shadow falls and how soft it is
-    pub shadow_dist: f32,
-    pub shadow_soft: f32,
-    /// factor for how round the corners of the plate are
-    pub corner: f32,
-    /// factor for how crisp the edges of the glass are: the bevel that bends the light and the line of light on the edge
-    pub sharp: f32,
-    /// the clear looks keep the colours of the layers (the plate is clear glass all the same), as Apple's do not
-    pub colour_clear: bool,
-    /// bevel, inner shadow and glow added to the glass of every layer (0 adds nothing), and how wide the bevel is (a factor)
-    pub bevel: f32,
-    pub bevel_width: f32,
-    pub inner_shadow: f32,
-    pub glow: f32,
-    /// factors: the bright rim all round, the sheen across the glass, the fine line of light on the edge, how wide the lens
-    /// that bends what is behind is, how far the colours split at its edge, how much the glass bends its own picture
-    pub rim: f32,
-    pub sheen: f32,
-    pub edge_line: f32,
-    /// factor for how thick the fine line of light on the edge is
-    pub edge_width: f32,
-    /// factor for how hard the edge of that line is (its width stays): 1 as drawn, more is a crisper step, less a softer fade
-    pub edge_sharp: f32,
-    pub lens_width: f32,
-    pub dispersion: f32,
-    pub inner_bend: f32,
-    /// the soft, wide light that lies along the edge turned to the light, under the crisp line (a factor)
-    pub soft_light: f32,
-    /// the shape of the plate of every icon in every look (None: no plate at all); only how the icons are drawn, never kept in a document
-    pub plate: Shape,
-    /// how the symbols of the clear looks stand out of their glass (see `ClearStyle`)
-    pub clear: ClearStyle,
-    /// the default look dresses a plain icon as the tinted looks do: its layers that are not glass become glass
-    /// (light on their edges, a shadow under them), and an icon without a plate of its own gets one in its own colour
-    /// instead of the white or the grey one that is the same for every icon
-    pub dress: bool,
-    /// the glass edge of the phone's launcher (`edge_glow`), over the finished picture: a light rim along the plate's
-    /// outline, strongest where it faces the light, and a faint bevel inside it (0 adds nothing)
-    pub edge_glow: f32,
-    /// 0: the edge light is white added to the glass; 1: it is a screen by a power, which keeps the glass's own colour
-    /// (a purple plate gets a pink line, not a white one: the hue of the light follows the glass, as on macOS Tahoe)
-    pub hue_mix: f32,
-    /// the edges that face away from the light get a darker, deeper line (a power of the colour: it darkens green more
-    /// than red, so purple gets purpler); 0 adds nothing
-    pub edge_dark: f32,
-    /// the glass gets deeper in its own colour (a power of it) all along its edge, inside it; 0 adds nothing
-    pub inner_dark: f32,
-    /// how many times wider the edge line of the plate is than that of the layers on it
-    pub plate_edge: f32,
-}
-
-/// How a clear icon is made: its symbol and its plate. The colours of the artwork go in all but `Colour`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ClearStyle {
-    /// pale frosted symbols on pale frost (the first clear look: soft, but it washes out on a light picture)
-    #[default]
-    Frost,
-    /// bright white symbols with a shadow under them, on a smoky plate: reads on any picture (Apple's clear look)
-    Contrast,
-    /// dark ink symbols on a milky plate (the monochrome look of a light desktop)
-    Ink,
-    /// the symbols keep their colours on clear glass
-    Colour,
-    /// Frost over dark and coloured pictures, Contrast over light ones: as the picture behind an icon gets bright, its plate turns
-    /// from pale frost to smoky glass and its symbol from a shade of the backdrop to white (decided by the shell's shader, see
-    /// `auto_amount`). Drawn as Frost; it comes last so that the codes of the others, which the tuning file keeps, stay.
-    Auto,
-}
-
-impl ClearStyle {
-    pub const ALL: [ClearStyle; 5] = [ClearStyle::Frost, ClearStyle::Contrast, ClearStyle::Ink, ClearStyle::Colour, ClearStyle::Auto];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ClearStyle::Frost => "Frost",
-            ClearStyle::Contrast => "Contrast",
-            ClearStyle::Ink => "Ink",
-            ClearStyle::Colour => "Colour",
-            ClearStyle::Auto => "Auto",
-        }
-    }
-
-    fn code(self) -> u8 {
-        self as u8
-    }
-
-    fn from_code(c: u8) -> ClearStyle {
-        ClearStyle::ALL.get(c as usize).copied().unwrap_or_default()
-    }
-
-    /// The symbols are coloured by what is behind the icon (by the shell's shader; `frost_ink` is the same on the processor).
-    pub fn follows_backdrop(self) -> bool {
-        matches!(self, ClearStyle::Frost | ClearStyle::Auto)
-    }
-
-    /// The plate tint over a backdrop of colour `back`: the style's own, and for Auto the one between Frost's and Contrast's that
-    /// the backdrop's lightness asks for (the shader does the same on the screen).
-    pub fn plate_tint_over(self, back: [f32; 3], dark: bool) -> [f32; 4] {
-        if self != ClearStyle::Auto {
-            return self.plate_tint(dark);
-        }
-        let (frost, smoky) = (ClearStyle::Frost.plate_tint(dark), ClearStyle::Contrast.plate_tint(dark));
-        let k = auto_amount(back);
-        [0, 1, 2, 3].map(|i| frost[i] + (smoky[i] - frost[i]) * k)
-    }
-
-    /// The tint of the live plate the shell draws under a clear icon (rgb + strength), light or dark look.
-    pub fn plate_tint(self, dark: bool) -> [f32; 4] {
-        match (self, dark) {
-            (ClearStyle::Contrast, false) => [0.26, 0.27, 0.32, 0.34],
-            (ClearStyle::Contrast, true) => [0.06, 0.06, 0.08, 0.55],
-            (ClearStyle::Ink, false) => [1.0, 1.0, 1.0, 0.62],
-            (ClearStyle::Ink, true) => [0.92, 0.93, 0.96, 0.50],
-            // Frost: the backdrop shows through in its own colour, a little deeper, so the light symbol of that colour reads
-            // (Auto starts from Frost's; over a light picture it moves to Contrast's, `plate_tint_over`)
-            (ClearStyle::Frost | ClearStyle::Auto, false) => [0.40, 0.42, 0.48, 0.20],
-            (ClearStyle::Frost | ClearStyle::Auto, true) => [0.06, 0.06, 0.08, 0.30],
-            (_, false) => [0.97, 0.97, 1.0, 0.24],
-            (_, true) => [0.10, 0.10, 0.12, 0.42],
-        }
-    }
-}
-
-/// The colour of a Frost symbol of lightness `lum` over a backdrop of colour `back` (as `glass.wgsl` draws it): a light
-/// shade of the backdrop's hue, or a deep one in the dark look.
-pub fn frost_ink(back: [f32; 3], lum: f32, dark: bool) -> [f32; 3] {
-    let m = back[0].max(back[1]).max(back[2]).max(0.05);
-    let n = back.map(|v| v / m);
-    let g = 0.299 * n[0] + 0.587 * n[1] + 0.114 * n[2];
-    let hue = n.map(|v| (g + (v - g) * 1.25).clamp(0.0, 1.0));
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    // (the symbol comes in the grey of the clear look, 0.5..1 light, 0.32..0.94 dark: its shades are spread out again)
-    if dark {
-        let l = ((lum - 0.32) / 0.62).clamp(0.0, 1.0);
-        hue.map(|h| mix(h * 0.22, mix(h, 1.0, 0.45), l))
-    } else {
-        let l = ((lum - 0.5) / 0.5).clamp(0.0, 1.0);
-        hue.map(|h| mix(h * 0.62, 1.0, 0.15 + 0.85 * l))
-    }
-}
-
-/// How far the Auto style has gone from Frost (0) to Contrast (1) over a backdrop of colour `back`: by how light the picture is,
-/// nothing below 0.55, all of it from 0.80 (`auto_amount` in src/glass.wgsl is the same).
-pub fn auto_amount(back: [f32; 3]) -> f32 {
-    let l = 0.299 * back[0] + 0.587 * back[1] + 0.114 * back[2];
-    let t = ((l - 0.55) / 0.25).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The colour of an Auto symbol of lightness `lum` over a backdrop of colour `back` (as `glass.wgsl` draws it; `frost_ink` is the
-/// Frost end of it): the Contrast end is white (0.80 to 1 by the artwork's own lightness), and what the picture holds darker than any
-/// symbol, the shadow under it, stays dark.
-pub fn auto_ink(back: [f32; 3], lum: f32, dark: bool) -> [f32; 3] {
-    let frost = frost_ink(back, lum, dark);
-    let k = auto_amount(back);
-    if k <= 0.0 {
-        return frost;
-    }
-    let (l, lo, hi) = if dark { (((lum - 0.32) / 0.62).clamp(0.0, 1.0), 0.12, 0.26) } else { (((lum - 0.5) / 0.5).clamp(0.0, 1.0), 0.30, 0.46) };
-    let s = ((lum - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let s = s * s * (3.0 - 2.0 * s);
-    let contrast = lum + (0.80 + 0.20 * l - lum) * s;
-    frost.map(|f| f + (contrast - f) * k)
-}
-
-/// The clear style the looks are drawn in now (the property functions are plain functions the documents call, so the
-/// tuning they follow is kept here; `Renderer` and `GlassTune::load` set it).
-static CLEAR_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub fn clear_style() -> ClearStyle {
-    ClearStyle::from_code(CLEAR_STYLE.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-pub fn set_clear_style(c: ClearStyle) {
-    CLEAR_STYLE.store(c.code(), std::sync::atomic::Ordering::Relaxed);
-}
-
-impl GlassTune {
-    /// the settings that change nothing: every factor 1, nothing added
-    const NEUTRAL: GlassTune = GlassTune {
-        specular: 1.0, blur: 1.0, refraction: 1.0, translucency: 1.0, shadow: 1.0, light: 231.5, shadow_dist: 1.0, shadow_soft: 1.0, corner: 1.0, sharp: 1.0, colour_clear: false,
-        bevel: 0.0, bevel_width: 1.0, inner_shadow: 0.0, glow: 0.0, rim: 1.0, sheen: 1.0, edge_line: 1.0, edge_width: 1.0, edge_sharp: 1.0, lens_width: 1.0, dispersion: 1.0, inner_bend: 1.0, soft_light: 1.0, plate: Shape::Squircle, clear: ClearStyle::Frost, dress: true, edge_glow: 0.0, hue_mix: 0.0, edge_dark: 0.0, inner_dark: 0.0, plate_edge: 1.0,
-    };
-}
-
-/// The reference glass: the look of the shell's own glass (src/glass.wgsl) on the icons, every factor at 1.
-impl Default for GlassTune {
-    fn default() -> GlassTune {
-        GLASS_PRESETS[0].1
-    }
-}
-
-/// The reference glass, the one the renders are made with unless the user tunes it (chosen by eye by the user, 2026-10-26):
-/// little specular, but a strong fine edge line and soft light along the edge, crisp, much frosting and see-through.
-pub const REFERENCE_GLASS: GlassTune = GlassTune {
-    specular: 0.32, edge_line: 2.0, soft_light: 3.0, rim: 0.85, sheen: 1.32, sharp: 1.83,
-    refraction: 0.5, lens_width: 1.0, dispersion: 1.0, inner_bend: 1.0, blur: 1.9, translucency: 1.4,
-    bevel: 0.0, bevel_width: 1.0, inner_shadow: 0.0, glow: 0.0,
-    shadow: 0.9, shadow_dist: 1.0, shadow_soft: 1.5,
-    // the user liked the phone's glass edge better than the edge line alone (2026-11-24)
-    edge_glow: 1.0,
-    ..GlassTune::NEUTRAL
-};
-
-/// Ready-made looks of the glass, for the buttons of the editor (the first one is the reference).
-pub const GLASS_PRESETS: [(&str, GlassTune); 5] = [
-    ("Liquid", REFERENCE_GLASS),
-    ("Frosted", GlassTune { specular: 0.8, blur: 1.9, refraction: 0.5, translucency: 1.4, shadow: 0.9, shadow_soft: 1.5, sharp: 0.6, ..GlassTune::NEUTRAL }),
-    ("Crystal", GlassTune { specular: 1.6, blur: 0.2, refraction: 1.8, translucency: 1.6, shadow: 0.8, shadow_dist: 0.8, shadow_soft: 0.8, sharp: 1.5, ..GlassTune::NEUTRAL }),
-    ("Matte", GlassTune { specular: 0.3, refraction: 0.2, translucency: 0.5, shadow: 1.2, shadow_dist: 1.2, shadow_soft: 1.4, sharp: 0.5, ..GlassTune::NEUTRAL }),
-    ("Flat", GlassTune { specular: 0.15, blur: 0.0, refraction: 0.0, translucency: 0.0, shadow: 0.4, shadow_dist: 0.6, sharp: 1.0, ..GlassTune::NEUTRAL }),
-];
-
-impl GlassTune {
-    fn path() -> std::path::PathBuf {
-        let base = std::env::var("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-        base.join("memrium").join("icon-glass")
-    }
-
-    /// The saved tuning: numbers in a fixed order; an older file has fewer, and what it lacks stays as in the reference.
-    pub fn load() -> GlassTune {
-        let text = std::fs::read_to_string(GlassTune::path()).unwrap_or_default();
-        let v: Vec<f32> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        let mut t = GlassTune::default();
-        if v.len() < 5 {
-            return t;
-        }
-        // (a file from before the light and corner settings has only the first five, and is read with the others neutral)
-        if v.len() < 9 {
-            t = GlassTune { light: GlassTune::NEUTRAL.light, shadow_dist: 1.0, shadow_soft: 1.0, corner: 1.0, sharp: 1.0, ..t };
-        }
-        let at = |i: usize, d: f32| v.get(i).copied().unwrap_or(d);
-        let n = GlassTune::NEUTRAL;
-        let colour_clear = at(10, 0.0) > 0.5;
-        // (a file from before the clear styles has only "keeps colours": that is the Colour style)
-        let clear = match v.get(25) {
-            Some(c) => ClearStyle::from_code(*c as u8),
-            None if colour_clear => ClearStyle::Colour,
-            None => ClearStyle::Frost,
-        };
-        set_clear_style(clear);
-        GlassTune {
-            clear,
-            dress: at(26, 1.0) > 0.5,
-            edge_glow: at(27, t.edge_glow),
-            hue_mix: at(28, n.hue_mix), edge_dark: at(29, n.edge_dark), inner_dark: at(30, n.inner_dark), plate_edge: at(31, n.plate_edge),
-            specular: at(0, t.specular), blur: at(1, t.blur), refraction: at(2, t.refraction), translucency: at(3, t.translucency), shadow: at(4, t.shadow),
-            light: at(5, t.light), shadow_dist: at(6, t.shadow_dist), shadow_soft: at(7, t.shadow_soft), corner: at(8, t.corner), sharp: at(9, t.sharp),
-            colour_clear: clear == ClearStyle::Colour,
-            plate: Shape::from_code(at(11, t.plate.code() as f32) as u8).unwrap_or(t.plate),
-            bevel: at(12, n.bevel), bevel_width: at(13, n.bevel_width), inner_shadow: at(14, n.inner_shadow), glow: at(15, n.glow),
-            rim: at(16, n.rim), sheen: at(17, n.sheen), edge_line: at(18, n.edge_line), lens_width: at(19, n.lens_width), dispersion: at(20, n.dispersion), inner_bend: at(21, n.inner_bend), soft_light: at(22, n.soft_light), edge_width: at(23, n.edge_width), edge_sharp: at(24, n.edge_sharp),
-        }
-    }
-
-    pub fn save(&self) {
-        self.save_to(&GlassTune::path());
-    }
-
-    /// Writes the tuning to `path` (the same file format as the saved tuning).
-    pub fn save_to(&self, path: &std::path::Path) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let v = [
-            self.specular, self.blur, self.refraction, self.translucency, self.shadow, self.light, self.shadow_dist, self.shadow_soft, self.corner, self.sharp,
-            self.colour_clear as u8 as f32, self.plate.code() as f32, self.bevel, self.bevel_width, self.inner_shadow, self.glow, self.rim, self.sheen,
-            self.edge_line, self.lens_width, self.dispersion, self.inner_bend, self.soft_light, self.edge_width, self.edge_sharp,
-            self.clear.code() as f32, self.dress as u8 as f32, self.edge_glow, self.hue_mix, self.edge_dark, self.inner_dark, self.plate_edge,
-        ];
-        let _ = std::fs::write(path, v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ") + "\n");
-    }
-
-    /// The tuning the plate is drawn with.
-    fn for_plate(&self) -> GlassTune {
-        GlassTune { edge_width: self.edge_width * self.plate_edge, ..*self }
-    }
-
-    fn apply(&self, g: Glass) -> Glass {
-        if !g.enabled {
-            return g;
-        }
-        Glass {
-            specular: (g.specular * self.specular).clamp(0.0, 2.0),
-            blur: (g.blur * self.blur).clamp(0.0, 1.0),
-            refraction: (g.refraction * self.refraction).clamp(0.0, 2.0),
-            translucency: (g.translucency * self.translucency).clamp(0.0, 1.0),
-            shadow_amount: (g.shadow_amount * self.shadow).clamp(0.0, 1.0),
-            bevel: (g.bevel + self.bevel).clamp(0.0, 1.0),
-            bevel_width: (g.bevel_width * self.bevel_width).clamp(0.0, 1.0),
-            inner_shadow: (g.inner_shadow + self.inner_shadow).clamp(0.0, 1.0),
-            glow: (g.glow + self.glow).clamp(0.0, 1.0),
-            ..g
-        }
-    }
-
-    /// The direction from the glass towards the light.
-    fn light_toward(&self) -> (f32, f32) {
-        let (x, y) = self.light_dir();
-        (-x, -y)
-    }
-
-    /// The direction the light travels in (pointing from the light to the glass).
-    fn light_dir(&self) -> (f32, f32) {
-        let a = self.light.to_radians();
-        (a.cos(), a.sin())
-    }
-}
-
 /// The glass of the flat version: no bending, frosting or see-through, only a faint light on the edge and a small shadow.
 fn primitive_glass(g: Glass) -> Glass {
     if !g.enabled {
@@ -983,23 +696,48 @@ impl Renderer {
         }
     }
 
-    pub fn new() -> Renderer {
-        Renderer::default()
-    }
-
-    /// The colour the tinted looks are drawn in now.
-    /// The clear style drawn: the tuning's ("keeps colours" set in an older way is the Colour style).
-    fn clear(&self) -> ClearStyle {
-        if self.tune.colour_clear {
-            ClearStyle::Colour
-        } else {
-            self.tune.clear
+    /// A renderer that draws on `engine`'s card and shares its memory, with the reference glass.
+    pub fn new(engine: &Engine) -> Renderer {
+        Renderer {
+            engine: engine.clone(),
+            tint: DEFAULT_TINT,
+            sharp_tint: true,
+            all_cores: false,
+            stop: None,
+            rasters: HashMap::new(),
+            flat: false,
+            tune: GlassTune::default(),
+            backdrop: None,
+            bare: false,
+            cpu: false,
+            share_card: false,
+            tint_override: None,
+            tint_by_icon: false,
+            target: None,
+            gather: None,
+            masks: HashMap::new(),
+            behind: None,
+            blurs: HashMap::new(),
+            plates: Vec::new(),
+            in_dark: false,
+            draft: false,
+            draft_samples: 0,
+            quick: false,
+            own: None,
+            object: false,
+            colours: HashMap::new(),
+            trees: HashMap::new(),
         }
     }
 
-    /// The colour this renderer draws the tinted looks in.
-    pub fn tint(&self) -> [f32; 3] {
-        self.tint_override.unwrap_or_else(tint)
+    /// The engine it draws on.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// What it makes the clear and tinted looks of now.
+    pub fn palette(&self) -> Palette {
+        Palette { tint: self.tint_override.unwrap_or(self.tint), clear: self.tune.clear_style(), sharp: self.sharp_tint }
     }
 
     /// The coverage of the plate's shape in a picture of `n` pixels, worked out once for each size.
@@ -1036,9 +774,11 @@ impl Renderer {
         // (a picture of its own, drawn now, whatever `render_many` is gathering; always by the processor: the card's differs
         // by a hair, and the mark of a theme's picture holds this colour)
         let (gather, cpu) = (self.gather.take(), std::mem::replace(&mut self.cpu, true));
+        // (and always in the same light: the colour is remembered, and a plate must not change it as the light goes round)
+        let light = std::mem::replace(&mut self.tune.light, GlassTune::NEUTRAL.light);
         self.bare = true;
         let img = self.render_as(doc, Appearance::Default, 64);
-        self.bare = bare;
+        (self.bare, self.tune.light) = (bare, light);
         (self.gather, self.cpu) = (gather, cpu);
         self.tint_override = over;
         self.own = own;
@@ -1068,16 +808,16 @@ impl Renderer {
     }
 
     /// The drawn layer (straight alpha, `n` x `n`), recoloured when its settings or the look ask for it.
-    pub fn raster(&mut self, layer: &Layer, props: &Props, doc: &IconDoc, app: Appearance, n: u32) -> Arc<RgbaImage> {
-        let style = self.clear();
-        set_clear_style(style);
+    pub fn raster(&mut self, layer: &Layer, props: &Props, app: Appearance, n: u32) -> Arc<RgbaImage> {
+        let by = self.palette();
+        let style = by.clear;
         let treated = (app.is_clear() && style != ClearStyle::Colour) || app.is_tinted();
         let key_in = |look: Option<Appearance>| {
             hash_of(&[
                 &|h| layer.svg.hash(h),
                 &|h| props.fill.map(|c| c.map(|v| v.to_bits())).hash(h),
                 &|h| gradient_bits(&props.gradient).hash(h),
-                &|h| (look.map(|a| a.label()), if look.is_some_and(|a| a.is_tinted()) { self.tint().map(|v| v.to_bits()) } else { [0; 3] }, if look.is_some_and(|a| a.is_clear()) { style.code() } else { 0 }).hash(h),
+                &|h| (look.map(|a| a.label()), if look.is_some_and(|a| a.is_tinted()) { (by.tint.map(|v| v.to_bits()), by.sharp) } else { ([0; 3], true) }, if look.is_some_and(|a| a.is_clear()) { style.code() } else { 0 }).hash(h),
             ])
         };
         let key = key_in(treated.then_some(app));
@@ -1105,10 +845,8 @@ impl Renderer {
             return plain;
         }
         let mut img = (*plain).clone();
-        // (read once: it is behind a lock, and every thread drawing at once would queue on it for each pixel)
-        let tint = self.tint();
         for p in img.pixels_mut().filter(|p| p[3] != 0) {
-            let c = treat([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], app, tint, style);
+            let c = treat([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], app, &by);
             *p = Rgba([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8, p[3]]);
         }
         let img = Arc::new(img);
@@ -1156,8 +894,8 @@ impl Renderer {
     /// The plate as it is drawn: the document's own, except that the shape is the global one, and that the default look of an
     /// icon without a plate gets a light one (so that it is not the only look left bare).
     pub fn plate_for(&self, doc: &IconDoc, app: Appearance) -> Background {
-        set_clear_style(self.clear());
-        let mut b = doc.background.resolve(app, &auto_background(self.tint()));
+        let by = self.palette();
+        let mut b = by.background(doc, app);
         // (a folder or a file is the object itself: no plate in any look)
         if self.tune.plate == Shape::None || doc.context.is_object() {
             return Background { shape: Shape::None, fill: FillKind::None, glass: Glass { enabled: false, ..b.glass }, ..b };
@@ -1172,7 +910,7 @@ impl Renderer {
             b = Background { fill: FillKind::Gradient, top, bottom, glass: Glass { specular: 0.6, ..b.glass }, ..b };
         }
         if (app == Appearance::Dark || self.in_dark) && is_black_plate(&b) {
-            b = auto_background(self.tint())(Appearance::Dark, &b);
+            b = by.auto_background(Appearance::Dark, &b);
         }
         Background { shape: self.tune.plate, ..b }
     }
@@ -1194,6 +932,7 @@ impl Renderer {
 
     /// The document as a picture of `n` x `n` pixels in the look `app`.
     pub fn render(&mut self, doc: &IconDoc, app: Appearance, n: u32) -> RgbaImage {
+        let _cores = Cores::all(self.all_cores);
         // a look drawn from another look is that look's picture (the tinted-by-icon look asked for by the caller is not)
         if !self.tint_by_icon {
             let (from, by_icon) = doc.source(app);
@@ -1235,11 +974,11 @@ impl Renderer {
             f => f,
         };
         // (the shape is the global one, which is never kept in a document: the document's own stays)
-        bg = Background { shape: background_for(doc, app).shape, fill, top, bottom, ..bg };
+        bg = Background { shape: self.palette().background(doc, app).shape, fill, top, bottom, ..bg };
         let mut props = Vec::new();
         fn walk(r: &Renderer, nodes: &[Node], app: Appearance, out: &mut Vec<(u32, Props)>) {
             for n in nodes {
-                let mut p = effective_props(n, app);
+                let mut p = r.palette().props(n, app);
                 if let Kind::Layer(_) = n.kind {
                     p.glass = r.dressed(p.glass, app);
                 }
@@ -1270,14 +1009,19 @@ impl Renderer {
         // (in a theme build the few icons with 3D objects are the processor's: they would hold the card for longer than the
         // hundreds of flat ones that wait for it)
         let apart = self.share_card && doc.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if crate::solid::Solid::is(&l.svg)));
-        if !self.cpu && !apart && !cfg!(test) && gpu::there() {
+        let engine = self.engine.clone();
+        if let Some(card) = (!self.cpu && !apart && (!cfg!(test) || self.target.is_some())).then(|| engine.gpu()).flatten() {
             let mut job = self.gather.as_mut().map(|g| std::mem::take(&mut g.job)).unwrap_or_default();
-            let written = gpu::write(self, &mut job, doc, app, n);
+            job.alone = self.gather.is_none() && !self.share_card && (n >= 256 || self.target.is_some());
+            let written = gpu::write(self, card, &mut job, doc, app, n);
             if let Some(g) = &mut self.gather {
                 g.job = job;
                 on_card = written.then(|| RgbaImage::new(0, 0));
             } else if written {
-                on_card = gpu::run(job, self.share_card).and_then(|mut v| v.pop());
+                on_card = gpu::run(&engine, card, job, self.share_card, self.target.as_ref()).and_then(|mut v| v.pop());
+                if let Some(t) = &mut self.target {
+                    t.done = on_card.is_some();
+                }
             }
         }
         if let (Some(g), Some(img)) = (&mut self.gather, &on_card) {
@@ -1290,7 +1034,7 @@ impl Renderer {
         let mut img = on_card.unwrap_or_else(|| self.render_cpu(doc, app, n));
         if let Some((shape, amount, light)) = edge {
             let mask = self.mask(shape, n);
-            edge_glow(&mut img, &mask, amount, light);
+            edge_glow(&mut img, &mask, amount, light, &engine);
         }
         if let Some(g) = &mut self.gather {
             g.pictures.push(Gathered::Done(std::mem::take(&mut img)));
@@ -1328,7 +1072,8 @@ impl Renderer {
     pub fn render_many(&mut self, doc: &IconDoc, wants: &[Want]) -> Vec<RgbaImage> {
         let own = (self.bare, self.tint_override);
         // (the card has enough to do: nothing is written down for it)
-        if !self.cpu && self.share_card && gpu::busy() {
+        let engine = self.engine.clone();
+        if !self.cpu && self.share_card && engine.gpu().is_some_and(|g| g.busy()) {
             self.cpu = true;
             let done = self.render_many(doc, wants);
             self.cpu = false;
@@ -1340,7 +1085,8 @@ impl Renderer {
             self.render(doc, w.look, w.n);
         }
         let Gather { job, pictures } = self.gather.take().unwrap_or_default();
-        let mut card = gpu::run(job, self.share_card).map(|v| v.into_iter());
+        // (nothing for the card: it is not even opened, for a renderer that is kept on the processor)
+        let mut card = if job.is_empty() { None } else { engine.gpu().and_then(|g| gpu::run(&engine, g, job, self.share_card, None)).map(|v| v.into_iter()) };
         let cpu = std::mem::replace(&mut self.cpu, true);
         let done = pictures
             .into_iter()
@@ -1364,6 +1110,7 @@ impl Renderer {
 
     /// `render` on the processor.
     pub fn render_cpu(&mut self, doc: &IconDoc, app: Appearance, n: u32) -> RgbaImage {
+        let _cores = Cores::all(self.all_cores);
         let nn = n as usize;
         let fit = plate_fit();
         let bg = self.plate_for(doc, app);
@@ -1426,13 +1173,13 @@ impl Renderer {
         let fit = plate_fit();
 
         for node in &doc.nodes {
-            self.draw_node(node, doc, app, &mut accum, Place { scale: fit, off: [0.0, 0.0] }, mask);
+            self.draw_node(node, app, &mut accum, Place { scale: fit, off: [0.0, 0.0] }, mask);
         }
         accum.to_image()
     }
 
-    fn draw_node(&mut self, node: &Node, doc: &IconDoc, app: Appearance, accum: &mut Buf, place: Place, mask: Option<&[f32]>) {
-        let mut p = effective_props(node, app);
+    fn draw_node(&mut self, node: &Node, app: Appearance, accum: &mut Buf, place: Place, mask: Option<&[f32]>) {
+        let mut p = self.palette().props(node, app);
         if !p.visible {
             return;
         }
@@ -1449,7 +1196,7 @@ impl Renderer {
                 // does not blur it
                 let k = p.scale * place.scale;
                 let m = (nf * k).round().clamp(8.0, 2.0 * nf.max(512.0)) as u32;
-                let img = self.raster(layer, &p, doc, app, m);
+                let img = self.raster(layer, &p, app, m);
                 let off = [p.offset[0] * nf * place.scale + place.off[0], p.offset[1] * nf * place.scale + place.off[1]];
                 let moved = place_at(&img, n, [(nf / 2.0 + off[0] - m as f32 / 2.0).round() as i32, (nf / 2.0 + off[1] - m as f32 / 2.0).round() as i32]);
                 composite(accum, moved, &p, mask, &self.tune);
@@ -1459,14 +1206,14 @@ impl Renderer {
                 let combined = p.glass_mode == GlassMode::Combined && p.glass.enabled;
                 if plain && !combined {
                     for c in &g.children {
-                        self.draw_node(c, doc, app, accum, place, mask);
+                        self.draw_node(c, app, accum, place, mask);
                     }
                     return;
                 }
                 // the group is drawn on its own and then put on as one piece
                 let mut inner = Buf::new(n);
                 for c in &g.children {
-                    self.draw_node(c, doc, app, &mut inner, Place { scale: 1.0, off: [0.0, 0.0] }, None);
+                    self.draw_node(c, app, &mut inner, Place { scale: 1.0, off: [0.0, 0.0] }, None);
                 }
                 let moved = transform(&inner, p.scale * place.scale, [p.offset[0] * nf * place.scale + place.off[0], p.offset[1] * nf * place.scale + place.off[1]]);
                 let own = if combined { p } else { Props { glass: Glass { enabled: false, ..p.glass }, ..p } };
@@ -1499,7 +1246,7 @@ impl Renderer {
             }
         };
         if app.is_tinted() || app.is_clear() {
-            let t = app.is_tinted().then(|| self.tint_override.unwrap_or_else(|| self.tint()));
+            let t = app.is_tinted().then(|| self.palette().tint);
             recolour(&mut s, t);
             for inner in &mut s.inside {
                 recolour(inner, t);
@@ -1534,31 +1281,16 @@ impl Renderer {
             &|h| (s.colour.map(f32::to_bits), view.centre.map(f32::to_bits), view.unit.to_bits(), view.samples, view.shadow).hash(h),
             &|h| ground_key.hash(h),
         ]);
-        static KEPT: std::sync::Mutex<Vec<(u64, Arc<solid::Shot>)>> = std::sync::Mutex::new(Vec::new());
-        let kept = KEPT.lock().unwrap().iter().find(|k| k.0 == key).map(|k| k.1.clone());
-        let shot = kept.unwrap_or_else(|| {
+        let engine = self.engine.clone();
+        let kept = engine.kept();
+        let shot = kept.shots.get(&key).unwrap_or_else(|| {
             // (the ground is kept too: while an object is turned it stays the same, and its blurred copy is slow to make)
-            static GROUNDS: std::sync::Mutex<Vec<(u64, Arc<solid::Ground>)>> = std::sync::Mutex::new(Vec::new());
-            let kept_ground = GROUNDS.lock().unwrap().iter().find(|g| g.0 == ground_key).map(|g| g.1.clone());
-            let ground = kept_ground.unwrap_or_else(|| {
-                let g = Arc::new(solid::Ground::new(&ground));
-                let mut all = GROUNDS.lock().unwrap();
-                if all.len() >= 4 {
-                    all.remove(0);
-                }
-                all.push((ground_key, g.clone()));
-                g
-            });
-            let shot = Arc::new(solid::render(&s, &ground, &view));
-            let mut all = KEPT.lock().unwrap();
-            if all.len() >= 24 {
-                all.remove(0);
-            }
+            let ground = kept.grounds.get_or(ground_key, || Arc::new(solid::Ground::new(&ground)));
+            let begun = self.stop.as_ref().map(Stop::count);
+            let given_up = || self.stop.as_ref().map(Stop::count) != begun;
+            let shot = Arc::new(solid::render(&engine, &s, &ground, &view, &given_up));
             // (one given up half done is not kept)
-            if !shot.cut {
-                all.push((key, shot.clone()));
-            }
-            shot
+            if shot.cut { shot } else { kept.shots.put(key, shot) }
         });
         let out = &shot.image;
         let Some(bb) = bounds(&out.pixels.iter().map(|p| p[3]).collect::<Vec<f32>>(), n) else { return };
@@ -1622,7 +1354,8 @@ impl Renderer {
         // from the layer up: the layer's own placement first, then each group's
         let (mut s, mut o, mut shown) = (1.0f32, [0.0f32, 0.0f32], true);
         for (k, n) in chain.iter().rev().enumerate() {
-            let p = effective_props(n, app);
+            // (where a layer is does not hang on what the clear and tinted looks are made of)
+            let p = Palette::default().props(n, app);
             shown &= p.visible;
             if k == 0 {
                 s = p.scale;
@@ -1646,7 +1379,8 @@ impl Renderer {
             if !shown {
                 continue;
             }
-            let img = self.raster(layer, &effective_props(node, app), doc, app, n);
+            let props = self.palette().props(node, app);
+            let img = self.raster(layer, &props, app, n);
             let c = n as f32 / 2.0;
             let sx = (x - c - o[0] * n as f32) / s + c;
             let sy = (y - c - o[1] * n as f32) / s + c;
@@ -1676,7 +1410,8 @@ impl Renderer {
         for node in &layers {
             let Kind::Layer(layer) = &node.kind else { continue };
             let (s, o, _) = Self::placement(doc, app, node.id)?;
-            let img = self.raster(layer, &effective_props(node, app), doc, app, n);
+            let props = self.palette().props(node, app);
+            let img = self.raster(layer, &props, app, n);
             let moved = transform(&Buf::from_image(&img), s, [o[0] * n as f32, o[1] * n as f32]);
             for i in 0..all.c[3].len() {
                 all.c[3][i] = all.c[3][i].max(moved.c[3][i]);
@@ -1691,6 +1426,7 @@ impl Renderer {
 }
 
 /// A gradient as something to hash.
+#[allow(clippy::type_complexity)]
 fn gradient_bits(g: &Option<Gradient>) -> Option<([u32; 3], [u32; 3], u32, bool, Vec<([u32; 2], u32, [u32; 3])>)> {
     g.map(|g| (g.a.map(f32::to_bits), g.b.map(f32::to_bits), g.angle.to_bits(), g.radial, g.blobs.used().iter().map(|b| (b.at.map(f32::to_bits), b.size.to_bits(), b.colour.map(f32::to_bits))).collect::<Vec<_>>()))
 }
@@ -1735,203 +1471,19 @@ fn paint_gradient(img: &mut RgbaImage, g: &Gradient) {
     }
 }
 
-/// The starting point of a layer's settings in look `app`: the clear and tinted looks are made by the system, so a layer
-/// is glass there unless a look says otherwise.
-fn auto_props(app: Appearance, base: &Props) -> Props {
-    let mut p = *base;
-    if app.is_clear() || app.is_tinted() {
-        p.glass = auto_glass(app);
-        if app.is_clear() {
-            p.opacity *= 0.92;
-        }
-    }
-    p
-}
-
-/// The settings a node is drawn with in look `app`: those of the default look, what the system makes of them in the clear
-/// and tinted looks, and what the looks on the way (the parent looks, then this one) changed.
-pub fn effective_props(node: &Node, app: Appearance) -> Props {
-    match node.kind {
-        Kind::Layer(_) => node.props().resolve(app, &auto_props),
-        Kind::Group(_) => node.props().get(app),
-    }
-}
-
-/// Make the settings of `node` in look `app` be `p`: the look keeps only what differs from what it inherits.
-pub fn set_node_props(node: &mut Node, app: Appearance, p: Props) {
-    match node.kind {
-        Kind::Layer(_) => node.props_mut().set(app, p, &auto_props),
-        Kind::Group(_) => node.props_mut().set(app, p, &|_, d| *d),
-    }
-}
-
-/// How far the translucency of a layer fades it down its height: at 1.0 the bottom row is fully see-through (1.6: the
-/// average layer is about as see-through as it was when the translucency was one even amount, 0.85 of the setting).
-pub const TRANSLUCENT_FADE: f32 = 1.6;
-
-/// Below this luminance the light tinted look makes the artwork darker than the plate (see `treat`).
-const SHARP_BELOW: f32 = 0.3;
-
-/// The sharper dark parts of the light tinted look (on; the example that compares the two switches it).
-pub static SHARP_TINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// How a colour of the artwork is made in the clear and tinted looks: light and shade are kept, the colour is not.
-fn treat(c: [f32; 3], app: Appearance, tint: [f32; 3], style: ClearStyle) -> [f32; 3] {
-    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    match (app, style) {
-        // white symbols, the artwork's shade kept as a light grey modelling
-        (Appearance::ClearLight | Appearance::ClearDark, ClearStyle::Contrast) => [0.80 + 0.20 * l; 3],
-        // ink: dark symbols (light parts of the artwork a little lighter)
-        (Appearance::ClearLight, ClearStyle::Ink) => [0.10 + 0.32 * l; 3],
-        (Appearance::ClearDark, ClearStyle::Ink) => [0.14 + 0.30 * l; 3],
-        (Appearance::ClearLight, _) => [0.50 + 0.50 * l; 3],
-        (Appearance::ClearDark, _) => [0.32 + 0.62 * l; 3],
-        _ => match app {
-        Appearance::TintedLight => {
-            let f = 0.35 + 0.65 * l;
-            let lit = [mix(tint[0], 1.0, f), mix(tint[1], 1.0, f), mix(tint[2], 1.0, f)];
-            // the darkest parts of the artwork (outlines, ink) go deeper than the plate instead of staying pale on it, so a
-            // picture with detail keeps its drawing; white and light symbols are not touched
-            if l < SHARP_BELOW && SHARP_TINT.load(std::sync::atomic::Ordering::Relaxed) {
-                let at = 0.35 + 0.65 * SHARP_BELOW;
-                let edge = [mix(tint[0], 1.0, at), mix(tint[1], 1.0, at), mix(tint[2], 1.0, at)];
-                let deep = [tint[0] * 0.42, tint[1] * 0.42, tint[2] * 0.42];
-                let k = l / SHARP_BELOW;
-                return [0, 1, 2].map(|i| mix(deep[i], edge[i], k));
-            }
-            lit
-        }
-        Appearance::TintedDark => [tint[0] * (0.42 + 0.55 * l), tint[1] * (0.42 + 0.55 * l), tint[2] * (0.42 + 0.55 * l)],
-        _ => c,
-        },
-    }
-}
-
-/// The glass a layer gets in the clear and tinted looks when it was not set there.
-fn auto_glass(app: Appearance) -> Glass {
-    let base = Glass { enabled: true, specular: 0.75, blur: if app.is_clear() { 0.4 } else { 0.0 }, refraction: 0.5, translucency: if app.is_clear() { 0.3 } else { 0.2 }, shadow: ShadowKind::Neutral, shadow_amount: 0.3, ..Glass::default() };
-    if !app.is_clear() {
-        return base;
-    }
-    match clear_style() {
-        // solid enough to read: little see-through, a firmer shadow lifting it off the plate
-        ClearStyle::Contrast => Glass { specular: 0.9, blur: 0.0, translucency: 0.05, shadow_amount: 0.6, ..base },
-        ClearStyle::Ink => Glass { specular: 0.35, blur: 0.0, translucency: 0.0, shadow_amount: 0.12, ..base },
-        ClearStyle::Colour => Glass { translucency: 0.1, blur: 0.1, ..base },
-        ClearStyle::Frost | ClearStyle::Auto => base,
-    }
-}
-
-static TINT: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
-static TINT_FROM: std::sync::OnceLock<fn() -> [f32; 3]> = std::sync::OnceLock::new();
-
-/// The tint where nobody has said one.
-pub const DEFAULT_TINT: [f32; 3] = [0.0, 0.48, 1.0];
-
-/// Where the first tint comes from (the accent of a desktop); asked when it is first needed and `set_tint` was not called.
-pub fn tint_from(ask: fn() -> [f32; 3]) {
-    let _ = TINT_FROM.set(ask);
-}
-
-/// The colour of the tinted looks: the accent of the shell's theme, the same for every icon (nothing in a document keeps it).
-pub fn tint() -> [f32; 3] {
-    let mut t = TINT.lock().unwrap();
-    *t.get_or_insert_with(|| TINT_FROM.get().map_or(DEFAULT_TINT, |ask| ask()))
-}
-
-/// Draw the tinted looks in `c` from now on (the editor follows the theme with this).
-pub fn set_tint(c: [f32; 3]) {
-    *TINT.lock().unwrap() = Some(c);
-}
-
 /// The empty border round the plate, a fraction of the icon: the same for every icon, so that all the plates are one size
 /// (what a document holds as its margin is not used).
 pub const PLATE_MARGIN: f32 = 0.04;
 
-/// Wait (at most `limit`) until the card can draw icons with 3D objects in them, whose kernels its driver compiles for some
-/// seconds the first time; false: there is no such card, or not in time. For measuring and comparing.
-pub fn wait_for_card(limit: std::time::Duration) -> bool {
-    let since = std::time::Instant::now();
-    let Some(d) = gpu::tracer() else { return false };
-    while !crate::solid::ready_on(d) {
-        if since.elapsed() > limit {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    true
-}
-
-/// The card the icons are drawn on, for the 3D tracer (None: the processor draws them).
-pub(crate) fn tracer() -> Option<&'static biformis::Device> {
-    gpu::tracer()
-}
-
+/// How much of the side of a picture the plate takes.
 pub fn plate_fit() -> f32 {
     1.0 - 2.0 * PLATE_MARGIN
 }
 
 /// The plate of every icon in the dark look.
 pub const DARK_BASE_TOP: [f32; 3] = [0.12, 0.12, 0.14];
+/// ... at its bottom.
 pub const DARK_BASE_BOTTOM: [f32; 3] = [0.02, 0.02, 0.03];
-
-/// Whether a plate of the dark look is a black one (a neutral near-black, however a document set it), not a colour of its
-/// own. All of these are drawn as the one dark base.
-fn is_black_plate(b: &Background) -> bool {
-    let black = |c: [f32; 3]| {
-        let (low, high) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-        high <= 0.25 && high - low <= 0.05
-    };
-    match b.fill {
-        // (the system's fill is the dark base in a dark look, whatever colours the document keeps)
-        FillKind::System => true,
-        FillKind::Solid => black(b.top),
-        FillKind::Gradient => black(b.top) && black(b.bottom),
-        FillKind::None | FillKind::Auto => false,
-    }
-}
-
-/// The starting point of the plate in look `app`, made of the default one: darker for the dark look, grey glass for the clear
-/// looks, the tint colour for the tinted ones.
-fn auto_background(tint: [f32; 3]) -> impl Fn(Appearance, &Background) -> Background {
-    move |app, base| {
-        let shape = if base.shape == Shape::None { Shape::Squircle } else { base.shape };
-        let glass = |specular: f32| Glass { enabled: true, specular, shadow: ShadowKind::Neutral, shadow_amount: 0.35, ..Glass::default() };
-        // the clear plate is frosted glass: what is under the icon shows through it
-        let clear = |specular: f32| Glass { translucency: 0.7, blur: 0.6, ..glass(specular) };
-        let scaled = |k: f32| [tint[0] * k, tint[1] * k, tint[2] * k];
-        match app {
-            Appearance::Default => *base,
-            // the base of every dark icon is the same, whatever the light one is
-            Appearance::Dark => Background { shape, fill: FillKind::Gradient, top: DARK_BASE_TOP, bottom: DARK_BASE_BOTTOM, glass: glass(0.5) },
-            Appearance::ClearLight | Appearance::ClearDark => {
-                let dark = app == Appearance::ClearDark;
-                let (top, bottom) = match (clear_style(), dark) {
-                    (ClearStyle::Contrast, false) => ([0.40; 3], [0.30; 3]),
-                    (ClearStyle::Contrast, true) => ([0.16; 3], [0.08; 3]),
-                    (ClearStyle::Ink, false) => ([0.97; 3], [0.88; 3]),
-                    (ClearStyle::Ink, true) => ([0.86; 3], [0.76; 3]),
-                    (_, false) => ([0.66; 3], [0.52; 3]),
-                    (_, true) => ([0.24; 3], [0.15; 3]),
-                };
-                Background { shape, fill: FillKind::Gradient, top, bottom, glass: clear(if dark { 0.6 } else { 0.75 }) }
-            }
-            Appearance::TintedLight => Background { shape, fill: FillKind::Gradient, top: scaled(1.05), bottom: scaled(0.82), glass: glass(0.7) },
-            Appearance::TintedDark => Background { shape, fill: FillKind::Gradient, top: scaled(0.2), bottom: scaled(0.12), glass: glass(0.9) },
-        }
-    }
-}
-
-/// The plate in look `app`: what the system makes of the default one, with what the looks on the way changed.
-pub fn background_for(doc: &IconDoc, app: Appearance) -> Background {
-    doc.background.resolve(app, &auto_background(tint()))
-}
-
-/// Make the plate in look `app` be `b`: the look keeps only what differs from what it inherits.
-pub fn set_background(doc: &mut IconDoc, app: Appearance, b: Background) {
-    let auto = auto_background(tint());
-    doc.background.set(app, b, &auto);
-}
 
 // ----------------------------------------------------------------------------------------------- putting a layer on
 
@@ -2341,11 +1893,11 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
 
 /// A document made from an SVG icon: a layer for each shape, groups as the drawing has them. The plate is empty, so the
 /// icon looks as it did until something is changed.
-pub fn import_svg(name: &str, svg_text: &str) -> Result<IconDoc, String> {
-    let doc = SvgDoc::from_text(svg_text).ok_or("this is not an SVG picture")?;
+pub fn import_svg(name: &str, svg_text: &str) -> Result<IconDoc, Error> {
+    let doc = SvgDoc::from_text(svg_text).ok_or_else(|| Error::Foreign("this is not an SVG picture".into()))?;
     let elements = doc.elements();
     if elements.is_empty() {
-        return Err("this picture has no shapes".into());
+        return Err(Error::Foreign("this picture has no shapes".into()));
     }
     let mut out = IconDoc::new(name);
     fn build(doc: &SvgDoc, items: &[Outline], elements: &[svgedit::Element], out: &mut IconDoc) -> Vec<Node> {
@@ -2380,9 +1932,13 @@ pub fn import_svg(name: &str, svg_text: &str) -> Result<IconDoc, String> {
 /// What can be done to the drawing of a layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SvgOp {
+    /// left and right change places
     FlipH,
+    /// top and bottom change places
     FlipV,
+    /// a quarter turn clockwise
     RotateCw,
+    /// a quarter turn the other way
     RotateCcw,
 }
 
@@ -2401,7 +1957,7 @@ pub fn transform_svg(svg: &str, op: SvgOp) -> Option<String> {
         let from = tag.find(&key)? + key.len();
         Some(tag[from..from + tag[from..].find('"')?].to_string())
     };
-    let nums = |s: &str| -> Vec<f32> { s.split(|c: char| c == ' ' || c == ',').filter_map(|t| t.parse().ok()).collect() };
+    let nums = |s: &str| -> Vec<f32> { s.split([' ', ',']).filter_map(|t| t.parse().ok()).collect() };
     let (x, y, w, h) = match attr("viewBox").map(|v| nums(&v)) {
         Some(v) if v.len() == 4 => (v[0], v[1], v[2], v[3]),
         _ => (0.0, 0.0, attr("width")?.trim_end_matches("px").parse().ok()?, attr("height")?.trim_end_matches("px").parse().ok()?),
@@ -2416,12 +1972,131 @@ pub fn transform_svg(svg: &str, op: SvgOp) -> Option<String> {
     Some(format!("{}<g transform=\"{t}\">{}</g>{}", &svg[..open_end], &svg[open_end..close_at], &svg[close_at..]))
 }
 
+/// A box blur with radius `r`, three passes each way (close to a gaussian); outside the picture is 0.
+fn blur_zero(src: &[f32], n: usize, r: usize) -> Vec<f32> {
+    let mut a = src.to_vec();
+    let mut b = vec![0f32; a.len()];
+    let k = (2 * r + 1) as f32;
+    for _ in 0..3 {
+        for y in 0..n {
+            let row = &a[y * n..(y + 1) * n];
+            let at = |x: isize| if x < 0 || x >= n as isize { 0.0 } else { row[x as usize] };
+            let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
+            for x in 0..n {
+                b[y * n + x] = acc / k;
+                acc += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
+            }
+        }
+        for x in 0..n {
+            let at = |y: isize| if y < 0 || y >= n as isize { 0.0 } else { b[y as usize * n + x] };
+            let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
+            for y in 0..n {
+                a[y * n + x] = acc / k;
+                acc += at(y as isize + r as isize + 1) - at(y as isize - r as isize);
+            }
+        }
+    }
+    a
+}
+
+/// The plate's coverage blurred for the rim of its glass edge, and wider for the bevel.
+pub(crate) type Blurs = Arc<(Vec<f32>, Vec<f32>)>;
+
+fn edge_blurs(shape: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
+    let side = n as f32 * plate_fit();
+    let (r_rim, r_bevel) = (((side * 0.02).round() as usize).max(1), ((side * 0.045).round() as usize).max(2));
+    (blur_zero(shape, n, r_rim), blur_zero(shape, n, r_bevel))
+}
+
+/// The glass edge of the phone's launcher (`android/src/apps.rs`, `glass_edges`) on a finished icon: along the outline
+/// of `shape` (the plate's coverage, n × n) a thin bright rim, strongest on the side turned to the light (`toward`, a
+/// unit vector from the glass to the light) and weaker on the opposite one, and a faint bevel inside it, lighter towards
+/// the light and darker away from it. `amount` scales it all (1 is the phone's). The picture has straight alpha.
+pub fn edge_glow(img: &mut RgbaImage, shape: &[f32], amount: f32, toward: (f32, f32), engine: &Engine) {
+    let n = img.width() as usize;
+    if n < 8 || shape.len() != n * n || img.height() as usize != n {
+        return;
+    }
+    // (the plate is the same picture after picture: its two blurs are kept)
+    let key = {
+        let mut h = 0xcbf29ce484222325u64 ^ (n as u64) << 32 ^ plate_fit().to_bits() as u64;
+        for v in shape {
+            h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let blurs = engine.kept().edges.get_or(key, || Arc::new(edge_blurs(shape, n)));
+    let (rim, bevel) = (&blurs.0, &blurs.1);
+    let (lx, ly) = toward;
+    let at = |v: &[f32], x: usize, y: usize| v[y.min(n - 1) * n + x.min(n - 1)];
+    let normal = |v: &[f32], x: usize, y: usize| {
+        let gx = at(v, x + 1, y) - at(v, x.saturating_sub(1), y);
+        let gy = at(v, x, y + 1) - at(v, x, y.saturating_sub(1));
+        let l = (gx * gx + gy * gy).sqrt();
+        if l < 1e-5 {
+            (0.0, 0.0)
+        } else {
+            (-gx / l, -gy / l)
+        }
+    };
+    let px = img.as_mut();
+    // (in bands of rows, on all the cores the editor lets it take)
+    let band = n.div_ceil(wide_threads(n * n) * 4).max(1);
+    let paint = |y0: usize, rows: &mut [u8]| {
+        for (dy, line) in rows.chunks_mut(n * 4).enumerate() {
+            let y = y0 + dy;
+            for x in 0..n {
+                let a = shape[y * n + x];
+                if a <= 0.0 {
+                    continue;
+                }
+                // (deep inside the shape there is neither rim nor bevel)
+                if rim[y * n + x] >= 0.97 && bevel[y * n + x] > 0.9999 {
+                    continue;
+                }
+                let edge = ((0.97 - rim[y * n + x]) / 0.42).clamp(0.0, 1.0).powf(1.3);
+                let (nx, ny) = normal(rim, x, y);
+                let facing = nx * lx + ny * ly;
+                let light = 0.2 + 0.8 * facing.max(0.0).powf(1.2) + 0.6 * (-facing).max(0.0).powf(1.5);
+                let t_rim = (edge * light * 0.8 * amount).min(0.85);
+                let band_of = ((1.0 - bevel[y * n + x]).clamp(0.0, 1.0) * 1.6).min(1.0);
+                let (bx, by) = normal(bevel, x, y);
+                let shade = (bx * lx + by * ly) * band_of * amount;
+                let p = &mut line[x * 4..][..4];
+                for c in 0..3 {
+                    let mut v = p[c] as f32;
+                    if shade > 0.0 {
+                        v += (255.0 - v) * (shade * 0.22).min(1.0);
+                    } else {
+                        v *= (1.0 + shade * 0.18).max(0.0);
+                    }
+                    v += (255.0 - v) * t_rim;
+                    p[c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    };
+    if band >= n {
+        paint(0, px);
+    } else {
+        std::thread::scope(|sc| {
+            for (k, rows) in px.chunks_mut(band * n * 4).enumerate() {
+                let paint = &paint;
+                sc.spawn(move || paint(k * band, rows));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    /// a renderer that draws no plate of its own, for the tests of the layers alone
+    fn renderer() -> Renderer {
+        Renderer::new(&Engine::on_processor())
+    }
+
     /// A renderer that draws the layers as the document has them: no plate, and plain layers left plain.
     fn bare() -> Renderer {
-        let mut r = Renderer::new();
+        let mut r = renderer();
         r.tune.plate = Shape::None;
         r.tune.dress = false;
         r
@@ -2430,7 +2105,7 @@ mod tests {
     #[test]
     fn a_look_can_be_drawn_from_another_look_or_from_tinted_by_icon() {
         let mut doc = import_svg("t", ICON).unwrap();
-        let mut r = Renderer::new();
+        let mut r = renderer();
         let (default, dark) = (r.render(&doc, Appearance::Default, 96), r.render(&doc, Appearance::Dark, 96));
         assert_ne!(default.as_raw(), dark.as_raw());
         // dark drawn as the default look
@@ -2439,7 +2114,7 @@ mod tests {
         assert_eq!(r.render(&doc, Appearance::Default, 96).as_raw(), default.as_raw(), "the default look is not changed by that");
         // the default look drawn as tinted by icon: what a caller asking for that look gets
         doc.bases = [Base::Own; 6];
-        let mut by_icon = Renderer::new();
+        let mut by_icon = renderer();
         by_icon.tint_by_icon = true;
         let tinted = by_icon.render(&doc, Appearance::TintedLight, 96);
         doc.bases[0] = Base::TintedByIcon;
@@ -2459,7 +2134,7 @@ mod tests {
     #[test]
     fn a_look_taken_from_another_can_be_made_its_own_and_draws_the_same() {
         let mut doc = import_svg("t", ICON).unwrap();
-        let mut r = Renderer::new();
+        let mut r = renderer();
         let shown = r.render(&doc, Appearance::Default, 96);
         // dark drawn as the default look, then made unique: its own settings are those, and nothing is followed any more
         doc.bases[1] = Base::Look(Appearance::Default);
@@ -2472,19 +2147,19 @@ mod tests {
         assert_eq!(r.render(&doc, Appearance::Dark, 96).as_raw(), shown.as_raw(), "dark now draws what default draws, by itself");
         // and it is its own: a change in the default look does not reach it
         let id = doc.layers()[0].id;
-        let mut p = effective_props(doc.find(id).unwrap(), Appearance::Default);
+        let mut p = Palette::default().props(doc.find(id).unwrap(), Appearance::Default);
         p.opacity = 0.4;
-        set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
+        Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
         assert_eq!(r.render(&doc, Appearance::Dark, 96).as_raw(), shown.as_raw(), "dark is not moved by it");
         assert_ne!(r.render(&doc, Appearance::Default, 96).as_raw(), shown.as_raw());
     }
 
     #[test]
     fn every_black_plate_of_the_dark_look_is_the_same() {
-        let r = Renderer::new();
+        let r = renderer();
         let mut doc = IconDoc::new("x");
         let usual = r.plate_for(&doc, Appearance::Dark);
-        let mut b = background_for(&doc, Appearance::Dark);
+        let mut b = Palette::default().background(&doc, Appearance::Dark);
         (b.top, b.bottom, b.glass.specular) = ([0.2, 0.2, 0.23], [0.1, 0.1, 0.12], 0.1);
         doc.background.pin(Appearance::Dark, b);
         assert_eq!(r.plate_for(&doc, Appearance::Dark), usual);
@@ -2500,9 +2175,9 @@ mod tests {
     #[test]
     fn a_plain_icon_is_dressed_in_the_default_look_only() {
         let doc = import_svg("t", r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><circle cx="32" cy="32" r="16" fill="#2060ff"/></svg>"##).unwrap();
-        let mut plain = Renderer::new();
+        let mut plain = renderer();
         plain.tune.dress = false;
-        let mut dressed = Renderer::new();
+        let mut dressed = renderer();
         assert!(dressed.tune.dress, "icons are dressed unless it is turned off");
         // (10, 32): on the plate, left of the circle
         let (white, pale) = (px(&plain.render(&doc, Appearance::Default, 128), 10, 64), px(&dressed.render(&doc, Appearance::Default, 128), 10, 64));
@@ -2549,15 +2224,33 @@ mod tests {
             let jar = crate::solid::Solid { material: crate::solid::Material::Crystal, fringe: 1.0, ..crate::solid::Solid::default() };
             l.svg = jar.to_svg();
         }
-        let mut r = Renderer::new();
+        let mut r = renderer();
         r.tune.edge_glow = 1.0;
         let one = r.render(&doc, Appearance::Default, 600);
-        use_all_cores(true);
-        let mut r = Renderer::new();
+        let mut r = renderer();
+        r.all_cores = true;
         r.tune.edge_glow = 1.0;
         let all = r.render(&doc, Appearance::Default, 600);
-        use_all_cores(false);
         assert!(one.as_raw() == all.as_raw(), "the same to the bit");
+    }
+
+    #[test]
+    fn two_renderers_at_once_keep_their_own_tint_and_glass() {
+        let doc = import_svg("t", ICON).unwrap();
+        let engine = Engine::on_processor();
+        let one = |tint: [f32; 3], clear: ClearStyle| {
+            let mut r = Renderer::new(&engine);
+            (r.tint, r.tune.clear) = (tint, clear);
+            [Appearance::TintedLight, Appearance::ClearLight].map(|look| r.render(&doc, look, 64).into_raw())
+        };
+        let (red, ink) = (one([0.9, 0.1, 0.1], ClearStyle::Frost), one([0.1, 0.2, 0.9], ClearStyle::Ink));
+        assert!(red[0] != ink[0] && red[1] != ink[1]);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..8).for_each(|_| assert!(one([0.9, 0.1, 0.1], ClearStyle::Frost) == red)));
+                s.spawn(|| (0..8).for_each(|_| assert!(one([0.1, 0.2, 0.9], ClearStyle::Ink) == ink)));
+            }
+        });
     }
 
     #[test]
@@ -2571,20 +2264,22 @@ mod tests {
         }
         let group = doc.nodes[1].id;
         doc.find_mut(group).unwrap().props_mut().default = Props { opacity: 0.8, scale: 0.9, offset: [0.03, -0.02], glass: Glass { enabled: true, ..Glass::default() }, glass_mode: GlassMode::Combined, ..Props::default() };
-        let mut cpu = Renderer::new();
+        let mut cpu = renderer();
         cpu.tune.bevel = 0.2;
-        let mut card = Renderer { tune: cpu.tune, ..Renderer::new() };
+        let engine = Engine::default();
+        let Some(g) = engine.gpu() else { return };
+        let mut card = Renderer { tune: cpu.tune, ..Renderer::new(&engine) };
         for look in Appearance::ALL {
             for n in [64, 700] {
                 let mut job = gpu::Job::default();
-                if !gpu::write(&mut card, &mut job, &doc, look, n) {
+                if !gpu::write(&mut card, g, &mut job, &doc, look, n) {
                     return;
                 }
-                let b = gpu::run(job, false).unwrap().remove(0);
+                let b = gpu::run(&engine, g, job, false, None).unwrap().remove(0);
                 let mut a = cpu.render_cpu(&doc, look, n);
                 // (the card puts the glass edge on as well)
                 if let Some((shape, amount, light)) = cpu.edge(&doc, look) {
-                    edge_glow(&mut a, &cpu.mask(shape, n), amount, light);
+                    edge_glow(&mut a, &cpu.mask(shape, n), amount, light, &engine);
                 }
                 let diffs: Vec<u8> = a.as_raw().iter().zip(b.as_raw()).map(|(x, y)| x.abs_diff(*y)).collect();
                 let mean = diffs.iter().map(|&d| d as f64).sum::<f64>() / diffs.len() as f64;
@@ -2658,28 +2353,28 @@ mod tests {
         let square = doc.layers()[0].id;
         {
             let n = doc.find_mut(square).unwrap();
-            let mut p = effective_props(n, Appearance::Dark);
+            let mut p = Palette::default().props(n, Appearance::Dark);
             p.visible = false;
-            set_node_props(n, Appearance::Dark, p);
+            Palette::default().set_props(n, Appearance::Dark, p);
         }
-        let mut r = Renderer::new();
+        let mut r = renderer();
         r.tune.dress = false;
         assert_eq!(px(&r.render(&doc, Appearance::Default, 64), 12, 50), [255, 0, 0, 255]);
         // hidden in the dark look only: what is there is the dark plate, the same for every icon
         let dark = px(&r.render(&doc, Appearance::Dark, 64), 12, 50);
         assert!(dark[0] < 80 && dark[3] == 255, "the layer is gone and the dark base shows: {dark:?}");
         let other = import_svg("other", r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#00ff00"/></svg>"##).unwrap();
-        let plate = |d: &IconDoc| background_for(d, Appearance::Dark);
+        let plate = |d: &IconDoc| Palette::default().background(d, Appearance::Dark);
         assert_eq!(plate(&doc).top, plate(&other).top, "the base of the dark icons is always the same");
         // the tinted looks paint everything in the tint colour (a purple here): plate and layers
-        set_tint([0.42, 0.34, 0.80]);
+        r.tint = [0.42, 0.34, 0.80];
         let tinted = px(&r.render(&doc, Appearance::TintedLight, 64), 12, 50);
         assert!(tinted[2] > tinted[1] + 20, "purple-ish plate: {tinted:?}");
         let clear = px(&r.render(&doc, Appearance::ClearLight, 64), 12, 50);
         assert!((clear[0] as i32 - clear[2] as i32).abs() < 12, "the clear look is grey: {clear:?}");
         // a look that was set keeps what it was given
         doc.background.default.fill = FillKind::Solid;
-        set_background(&mut doc, Appearance::TintedDark, Background { shape: Shape::Circle, fill: FillKind::Solid, top: [1.0, 0.0, 0.0], bottom: [1.0, 0.0, 0.0], glass: Glass::default() });
+        Palette::default().set_background(&mut doc, Appearance::TintedDark, Background { shape: Shape::Circle, fill: FillKind::Solid, top: [1.0, 0.0, 0.0], bottom: [1.0, 0.0, 0.0], glass: Glass::default() });
         let own = px(&r.render(&doc, Appearance::TintedDark, 64), 32, 4);
         assert!(own[0] > 200 && own[1] < 60, "its own plate colour: {own:?}");
     }
@@ -2694,9 +2389,9 @@ mod tests {
         assert_eq!(px(&r.render(&doc, Appearance::Dark, 64), 32, 32), [255, 0, 0, 255], "hidden in the dark look too");
         // set in the dark look, it stays so when the default look changes
         let n = doc.find_mut(circle).unwrap();
-        let mut p = effective_props(n, Appearance::Dark);
+        let mut p = Palette::default().props(n, Appearance::Dark);
         p.visible = true;
-        set_node_props(n, Appearance::Dark, p);
+        Palette::default().set_props(n, Appearance::Dark, p);
         assert_eq!(px(&r.render(&doc, Appearance::Dark, 64), 32, 32), [0, 0, 255, 255], "shown in the dark look");
         assert_eq!(px(&r.render(&doc, Appearance::Default, 64), 32, 32), [255, 0, 0, 255], "still hidden in the default one");
     }
@@ -2705,16 +2400,16 @@ mod tests {
     fn a_layer_can_be_painted_with_a_gradient_and_have_a_bevel_and_a_glow() {
         let mut doc = import_svg("t", ICON).unwrap();
         let id = doc.layers()[0].id;
-        let mut p = effective_props(doc.find(id).unwrap(), Appearance::Default);
+        let mut p = Palette::default().props(doc.find(id).unwrap(), Appearance::Default);
         p.gradient = Some(Gradient { a: [0.0, 0.0, 1.0], b: [1.0, 0.0, 0.0], ..Gradient::default() });
-        set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
+        Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
         let img = bare().render(&doc, Appearance::Default, 64);
         let (top, bottom) = (px(&img, 20, 10), px(&img, 20, 54));
         assert!(top[2] > 150 && top[0] < 100, "blue at the top: {top:?}");
         assert!(bottom[0] > 150 && bottom[2] < 100, "red at the bottom: {bottom:?}");
         // a radial one is the first colour in the middle of the shape
         p.gradient = Some(Gradient { radial: true, ..p.gradient.unwrap() });
-        set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
+        Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
         let plain = bare().render(&doc, Appearance::Default, 64);
         assert!(px(&plain, 12, 50)[0] > 100 || px(&plain, 12, 50)[2] > 100, "painted");
         // bevel, inner shadow and glow change the picture
@@ -2725,7 +2420,7 @@ mod tests {
         ] {
             let mut q = p;
             q.glass = Glass { specular: 0.0, shadow: ShadowKind::None, refraction: 0.0, ..glass };
-            set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, q);
+            Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, q);
             let with = bare().render(&doc, Appearance::Default, 64);
             assert_ne!(with.as_raw(), plain.as_raw(), "{name} changes the picture");
         }
@@ -2735,13 +2430,13 @@ mod tests {
     fn a_gradient_of_blobs_puts_each_colour_where_its_blob_is() {
         let mut doc = import_svg("t", ICON).unwrap();
         let id = doc.layers()[0].id;
-        let mut p = effective_props(doc.find(id).unwrap(), Appearance::Default);
+        let mut p = Palette::default().props(doc.find(id).unwrap(), Appearance::Default);
         let mut blobs = Blobs::default();
         blobs.spots[0] = Blob { at: [0.1, 0.5], size: 0.5, colour: [1.0, 0.0, 0.0] };
         blobs.spots[1] = Blob { at: [0.9, 0.5], size: 0.5, colour: [0.0, 1.0, 0.0] };
         blobs.count = 2;
         p.gradient = Some(Gradient { a: [0.0, 0.0, 1.0], blobs, ..Gradient::default() });
-        set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
+        Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
         let img = bare().render(&doc, Appearance::Default, 64);
         let (l, r) = (px(&img, 14, 32), px(&img, 50, 32));
         assert!(l[0] > l[1] && l[0] > 120, "red on the left: {l:?}");
@@ -2805,9 +2500,9 @@ mod tests {
     fn sharpness_changes_how_crisp_the_edges_of_the_glass_are() {
         let mut doc = import_svg("t", ICON).unwrap();
         let id = doc.layers()[0].id;
-        let mut p = effective_props(doc.find(id).unwrap(), Appearance::Default);
+        let mut p = Palette::default().props(doc.find(id).unwrap(), Appearance::Default);
         p.glass = Glass { enabled: true, specular: 1.0, refraction: 1.0, ..Glass::default() };
-        set_node_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
+        Palette::default().set_props(doc.find_mut(id).unwrap(), Appearance::Default, p);
         let draw = |sharp: f32| {
             let mut r = bare();
             r.tune = GlassTune { sharp, ..r.tune };
@@ -2825,131 +2520,5 @@ mod tests {
         let img = r.render(&doc, Appearance::Default, 64);
         assert_eq!(px(&img, 2, 2), [10, 200, 30, 255], "the picture holds the backdrop where nothing is drawn");
         assert_eq!(px(&img, 12, 50), [255, 0, 0, 255], "and the layers are on it");
-    }
-}
-
-/// A box blur with radius `r`, three passes each way (close to a gaussian); outside the picture is 0.
-fn blur_zero(src: &[f32], n: usize, r: usize) -> Vec<f32> {
-    let mut a = src.to_vec();
-    let mut b = vec![0f32; a.len()];
-    let k = (2 * r + 1) as f32;
-    for _ in 0..3 {
-        for y in 0..n {
-            let row = &a[y * n..(y + 1) * n];
-            let at = |x: isize| if x < 0 || x >= n as isize { 0.0 } else { row[x as usize] };
-            let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
-            for x in 0..n {
-                b[y * n + x] = acc / k;
-                acc += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
-            }
-        }
-        for x in 0..n {
-            let at = |y: isize| if y < 0 || y >= n as isize { 0.0 } else { b[y as usize * n + x] };
-            let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
-            for y in 0..n {
-                a[y * n + x] = acc / k;
-                acc += at(y as isize + r as isize + 1) - at(y as isize - r as isize);
-            }
-        }
-    }
-    a
-}
-
-/// The plate's coverage blurred for the rim of its glass edge, and wider for the bevel.
-type Blurs = Arc<(Vec<f32>, Vec<f32>)>;
-
-fn edge_blurs(shape: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
-    let side = n as f32 * plate_fit();
-    let (r_rim, r_bevel) = (((side * 0.02).round() as usize).max(1), ((side * 0.045).round() as usize).max(2));
-    (blur_zero(shape, n, r_rim), blur_zero(shape, n, r_bevel))
-}
-
-/// The glass edge of the phone's launcher (`android/src/apps.rs`, `glass_edges`) on a finished icon: along the outline
-/// of `shape` (the plate's coverage, n × n) a thin bright rim, strongest on the side turned to the light (`toward`, a
-/// unit vector from the glass to the light) and weaker on the opposite one, and a faint bevel inside it, lighter towards
-/// the light and darker away from it. `amount` scales it all (1 is the phone's). The picture has straight alpha.
-pub fn edge_glow(img: &mut RgbaImage, shape: &[f32], amount: f32, toward: (f32, f32)) {
-    let n = img.width() as usize;
-    if n < 8 || shape.len() != n * n || img.height() as usize != n {
-        return;
-    }
-    // (the plate is the same picture after picture: its two blurs are kept)
-    static KEPT: std::sync::Mutex<Vec<(u64, Blurs)>> = std::sync::Mutex::new(Vec::new());
-    let key = {
-        let mut h = 0xcbf29ce484222325u64 ^ (n as u64) << 32 ^ plate_fit().to_bits() as u64;
-        for v in shape {
-            h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
-        }
-        h
-    };
-    let kept = KEPT.lock().unwrap().iter().find(|k| k.0 == key).map(|k| k.1.clone());
-    let blurs = kept.unwrap_or_else(|| {
-        let b: Blurs = Arc::new(edge_blurs(shape, n));
-        let mut all = KEPT.lock().unwrap();
-        if all.len() >= 4 {
-            all.remove(0);
-        }
-        all.push((key, b.clone()));
-        b
-    });
-    let (rim, bevel) = (&blurs.0, &blurs.1);
-    let (lx, ly) = toward;
-    let at = |v: &[f32], x: usize, y: usize| v[y.min(n - 1) * n + x.min(n - 1)];
-    let normal = |v: &[f32], x: usize, y: usize| {
-        let gx = at(v, x + 1, y) - at(v, x.saturating_sub(1), y);
-        let gy = at(v, x, y + 1) - at(v, x, y.saturating_sub(1));
-        let l = (gx * gx + gy * gy).sqrt();
-        if l < 1e-5 {
-            (0.0, 0.0)
-        } else {
-            (-gx / l, -gy / l)
-        }
-    };
-    let px = img.as_mut();
-    // (in bands of rows, on all the cores the editor lets it take)
-    let band = n.div_ceil(wide_threads(n * n) * 4).max(1);
-    let paint = |y0: usize, rows: &mut [u8]| {
-        for (dy, line) in rows.chunks_mut(n * 4).enumerate() {
-            let y = y0 + dy;
-            for x in 0..n {
-                let a = shape[y * n + x];
-                if a <= 0.0 {
-                    continue;
-                }
-                // (deep inside the shape there is neither rim nor bevel)
-                if rim[y * n + x] >= 0.97 && bevel[y * n + x] > 0.9999 {
-                    continue;
-                }
-                let edge = ((0.97 - rim[y * n + x]) / 0.42).clamp(0.0, 1.0).powf(1.3);
-                let (nx, ny) = normal(rim, x, y);
-                let facing = nx * lx + ny * ly;
-                let light = 0.2 + 0.8 * facing.max(0.0).powf(1.2) + 0.6 * (-facing).max(0.0).powf(1.5);
-                let t_rim = (edge * light * 0.8 * amount).min(0.85);
-                let band_of = ((1.0 - bevel[y * n + x]).clamp(0.0, 1.0) * 1.6).min(1.0);
-                let (bx, by) = normal(bevel, x, y);
-                let shade = (bx * lx + by * ly) * band_of * amount;
-                let p = &mut line[x * 4..][..4];
-                for c in 0..3 {
-                    let mut v = p[c] as f32;
-                    if shade > 0.0 {
-                        v += (255.0 - v) * (shade * 0.22).min(1.0);
-                    } else {
-                        v *= (1.0 + shade * 0.18).max(0.0);
-                    }
-                    v += (255.0 - v) * t_rim;
-                    p[c] = v.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-    };
-    if band >= n {
-        paint(0, px);
-    } else {
-        std::thread::scope(|sc| {
-            for (k, rows) in px.chunks_mut(band * n * 4).enumerate() {
-                let paint = &paint;
-                sc.spawn(move || paint(k * band, rows));
-            }
-        });
     }
 }

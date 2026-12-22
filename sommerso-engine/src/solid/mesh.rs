@@ -1,5 +1,6 @@
 //! The triangles of an object: the built-in forms, an outline given thickness, soft blobs and models read from files.
 
+use crate::error::{damaged, Error};
 use super::{Form, Solid};
 use resvg::tiny_skia::PathSegment;
 use resvg::usvg;
@@ -121,6 +122,8 @@ pub fn drops(list: &[[f32; 7]]) -> Mesh {
     let mut mesh = Mesh::default();
     for d in list {
         let (at, up, r) = ([d[0], d[1], d[2]], unit([d[3], d[4], d[5]]), d[6]);
+        // (one that is not a number goes too)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(r > 1e-4) {
             continue;
         }
@@ -654,25 +657,25 @@ fn walk(g: &usvg::Group, out: &mut Vec<Vec<P>>) {
 const MOST_FACES: usize = 40_000;
 
 /// The corners and triangles of an OBJ, STL, GLB or glTF file, centred and fitted into the ball of radius 1.
-pub fn import(path: &Path) -> Result<(Vec<V>, Vec<[u32; 3]>), String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+pub fn import(path: &Path) -> Result<(Vec<V>, Vec<[u32; 3]>), Error> {
+    let data = std::fs::read(path)?;
     if data.len() > 80 << 20 {
-        return Err("The model file is larger than 80 MB.".into());
+        return Err(Error::TooBig("The model file is larger than 80 MB.".into()));
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let (points, faces) = match ext.as_str() {
         "obj" => obj(&String::from_utf8_lossy(&data)),
         "stl" => stl(&data),
         "glb" | "gltf" => gltf(&data, path.parent())?,
-        _ => return Err("Only OBJ, STL, GLB and glTF models are read.".into()),
+        _ => return Err(Error::Unsupported("Only OBJ, STL, GLB and glTF models are read.".into())),
     };
     fit(points, faces)
 }
 
-fn fit(mut points: Vec<V>, mut faces: Vec<[u32; 3]>) -> Result<(Vec<V>, Vec<[u32; 3]>), String> {
+fn fit(mut points: Vec<V>, mut faces: Vec<[u32; 3]>) -> Result<(Vec<V>, Vec<[u32; 3]>), Error> {
     faces.retain(|f| f.iter().all(|&i| (i as usize) < points.len() && points[i as usize].iter().all(|v| v.is_finite())));
     if faces.is_empty() {
-        return Err("No triangles were found in the model.".into());
+        return Err(Error::Unsupported("No triangles were found in the model.".into()));
     }
     let used = faces.iter().flatten().map(|&i| points[i as usize]);
     let (lo, hi) = used.fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|i| lo[i].min(p[i])), [0, 1, 2].map(|i| hi[i].max(p[i]))));
@@ -749,9 +752,9 @@ fn stl(data: &[u8]) -> (Vec<V>, Vec<[u32; 3]>) {
     (points, faces)
 }
 
-fn gltf(data: &[u8], dir: Option<&Path>) -> Result<(Vec<V>, Vec<[u32; 3]>), String> {
+fn gltf(data: &[u8], dir: Option<&Path>) -> Result<(Vec<V>, Vec<[u32; 3]>), Error> {
     use serde_json::Value;
-    let bad = || "The glTF file is not complete.".to_string();
+    let bad = || damaged("The glTF file is not complete.");
     let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let (json, binary): (&[u8], Option<&[u8]>) = if data.starts_with(b"glTF") {
         let len = word(12).ok_or_else(bad)?;
@@ -761,7 +764,7 @@ fn gltf(data: &[u8], dir: Option<&Path>) -> Result<(Vec<V>, Vec<[u32; 3]>), Stri
     } else {
         (data, None)
     };
-    let doc: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_slice(json).map_err(|e| damaged(e.to_string()))?;
     let int = |v: &Value| v.as_u64().map(|v| v as usize);
     let buffers: Vec<Vec<u8>> = doc["buffers"].as_array().ok_or_else(bad)?.iter().map(|b| match b["uri"].as_str() {
         None => binary.map(|b| b.to_vec()).unwrap_or_default(),
@@ -844,7 +847,7 @@ fn gltf(data: &[u8], dir: Option<&Path>) -> Result<(Vec<V>, Vec<[u32; 3]>), Stri
             };
             faces.extend(index.chunks_exact(3).map(|t| [base + t[0], base + t[1], base + t[2]]));
             if faces.len() > 2_000_000 {
-                return Err("The model has more than two million triangles.".into());
+                return Err(Error::TooBig("The model has more than two million triangles.".into()));
             }
         }
     }

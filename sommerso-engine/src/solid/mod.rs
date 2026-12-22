@@ -8,19 +8,24 @@ mod kernel;
 mod trace;
 
 pub use mesh::{import, outlines};
-pub use kernel::on_card;
-pub(crate) use kernel::{kernel as kernels, ready_on};
-pub(crate) use trace::{plan, soft_radius, Flat, Plan, Points};
-pub use trace::{render, touch, stop, stoppable, stops, Ground, Image, Shot, View};
+pub(crate) use kernel::kernel as kernels;
+pub(crate) use trace::{plan, soft_radius, Flat, Plan, Points, Studio, Tree};
+pub use trace::{render, touch, Ground, Image, Shot, View};
 
+use crate::engine::Shelf;
 use serde::{Deserialize, Serialize};
 
+/// What an object is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Form {
+    /// a rounded cube
     #[default]
     Cube,
+    /// a ball
     Sphere,
+    /// a ring
     Torus,
+    /// a rounded cylinder
     Cylinder,
     /// a cut gem
     Gem,
@@ -40,6 +45,7 @@ impl Form {
     /// The forms that can be added as they are.
     pub const BUILT_IN: [Form; 8] = [Form::Cube, Form::Sphere, Form::Torus, Form::Cylinder, Form::Gem, Form::Star, Form::Slab, Form::Blobs];
 
+    /// The name shown to the user.
     pub fn label(self) -> &'static str {
         match self {
             Form::Cube => "Cube",
@@ -56,11 +62,15 @@ impl Form {
     }
 }
 
+/// What an object is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Material {
+    /// frosted glass, as the flat glass layers are drawn
     #[default]
     Glass,
+    /// plastic with a soft gloss
     Plastic,
+    /// polished metal
     Metal,
     /// frosted glass, jelly: what is behind is blurred and the body glows with its colour
     Jelly,
@@ -71,6 +81,7 @@ pub enum Material {
 }
 
 impl Material {
+    /// All of them, as they are offered.
     pub const ALL: [Material; 5] = [Material::Glass, Material::Crystal, Material::Plastic, Material::Metal, Material::Jelly];
 
     /// whether light goes through it
@@ -78,6 +89,7 @@ impl Material {
         matches!(self, Material::Glass | Material::Jelly | Material::Crystal)
     }
 
+    /// The name shown to the user.
     pub fn label(self) -> &'static str {
         match self {
             Material::Glass => "Glass",
@@ -94,9 +106,13 @@ impl Material {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Part {
+    /// its form
     pub form: Form,
+    /// its size across, up and deep
     pub size: [f32; 3],
+    /// where its middle is
     pub at: [f32; 3],
+    /// its colour
     pub colour: [f32; 3],
     /// how round its edges are (0 .. 1)
     pub bevel: f32,
@@ -108,15 +124,21 @@ impl Default for Part {
     }
 }
 
+/// An object, as a layer keeps it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Solid {
+    /// its form
     pub form: Form,
+    /// what it is made of
     pub material: Material,
+    /// its colour
     pub colour: [f32; 3],
     /// turned about the upright axis, tipped towards the viewer, and rolled; degrees
     pub turn: f32,
+    /// tipped towards the viewer, in degrees
     pub tilt: f32,
+    /// rolled in the plane of the picture, in degrees
     pub roll: f32,
     /// how far a box reaches along x, y and z (half its sides; a cube is 0.62 every way)
     pub size: [f32; 3],
@@ -140,12 +162,15 @@ pub struct Solid {
     pub fringe: f32,
     /// soft blobs: how many, how much they run together, and which arrangement
     pub count: u32,
+    /// how far blobs run into each other
     pub merge: f32,
+    /// which of the many arrangements of the blobs
     pub seed: u32,
     /// the closed outlines of an extruded shape, in -1 .. 1 with y up
     pub rings: Vec<Vec<[f32; 2]>>,
     /// a model's corners and triangles
     pub points: Vec<[f32; 3]>,
+    /// the triangles of a model, by the numbers of their points
     pub faces: Vec<[u32; 3]>,
     /// clear glass only: how cloudy it is inside, as ice or milk glass is (0 .. 1): the light it lets through is turned
     /// to a cold white by the way it goes inside
@@ -154,6 +179,7 @@ pub struct Solid {
     pub name: String,
     /// moved by this and made this many times bigger, in its own space (for an object held in another: where in it)
     pub at: [f32; 3],
+    /// its size in the object that holds it
     pub scale: f32,
     /// an object held in another is turned in it by this (turn, tilt, roll in degrees, as the object's own are), about its
     /// middle; the holder turns everything with it on top of that
@@ -210,17 +236,14 @@ impl Solid {
         let to = from + svg[from..].find('"')?;
         // (the last ones read are kept: the editor asks for the same object several times a frame, and one with many points
         // takes milliseconds to read)
-        static KEPT: std::sync::Mutex<Vec<(String, Solid)>> = std::sync::Mutex::new(Vec::new());
+        // The one memory all engines share: it holds nothing but texts as they were read.
+        static READ: Shelf<String, Solid> = Shelf::new(12);
         let json = &svg[from..to];
-        if let Some((_, s)) = KEPT.lock().unwrap().iter().find(|k| k.0 == json) {
-            return Some(s.clone());
+        if let Some(s) = READ.find(|k| k == json) {
+            return Some(s);
         }
         let s: Solid = serde_json::from_str(&json.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&")).ok()?;
-        let mut kept = KEPT.lock().unwrap();
-        if kept.len() >= 12 {
-            kept.remove(0);
-        }
-        kept.push((json.to_string(), s.clone()));
+        READ.put(json.to_string(), s.clone());
         Some(s)
     }
 
@@ -276,11 +299,15 @@ impl Solid {
 mod tests {
     use super::*;
 
+    fn render(s: &Solid, ground: &Ground, view: &View) -> Shot {
+        super::render(&crate::Engine::on_processor(), s, ground, view, &|| false)
+    }
+
     fn ground(n: usize) -> Image {
         // stripes, for the glass to bend
         let mut img = Image::new(n);
         for (i, p) in img.pixels.iter_mut().enumerate() {
-            let stripe = (i / n) / (n / 8) % 2 == 0;
+            let stripe = ((i / n) / (n / 8)).is_multiple_of(2);
             *p = if stripe { [0.9, 0.2, 0.3, 1.0] } else { [0.1, 0.1, 0.12, 1.0] };
         }
         img

@@ -61,6 +61,7 @@ pub fn parse_hex(text: &str) -> Option<[f32; 3]> {
     Some([v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0])
 }
 
+/// `#rrggbb`, in small letters.
 pub fn to_hex(c: [f32; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", (c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8)
 }

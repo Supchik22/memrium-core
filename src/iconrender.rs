@@ -6,10 +6,12 @@ pub use sommerso_engine::iconrender::*;
 use crate::icondoc::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use sommerso_engine::{Card, Engine, Settings};
+pub use sommerso_engine::Stop;
 use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, OnceLock};
 
-/// The engine's renderer, which here uses the dedicated card only when the desktop's GPU preset would start a program on it
-/// now (gpu.toml: on mains power by default).
+/// The engine's renderer on the desktop's `engine`, with the desktop's accent.
 pub struct Renderer {
     engine: sommerso_engine::iconrender::Renderer,
     /// draw a theme's pictures again even where they are there already, drawn from the very same (`write_pages`)
@@ -24,17 +26,100 @@ fn hash_of(parts: &[&dyn Fn(&mut std::collections::hash_map::DefaultHasher)]) ->
     h.finish()
 }
 
-/// What the engine asks of whoever uses it: whether the card may be woken, and the colour of the tinted looks.
-fn follow_desktop() {
-    tint_from(|| chebrium::theme::Appearance::load().accent);
-    card_only_when(|| crate::gpu::wants_discrete(crate::gpu::load_mode(), None, crate::gpu::on_ac()));
+/// What the desktop's icons are made of now: the accent and the clear style (what the user's tuning said when it was last
+/// read or changed).
+static ACCENT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static CLEAR: Mutex<ClearStyle> = Mutex::new(ClearStyle::Frost);
+
+/// The engine of the desktop's programs, one a process. It uses the dedicated card only when the GPU preset would start a
+/// program on it now (gpu.toml: on mains power by default). `MEMRIUM_ICONS_CPU=1` keeps the drawing on the processor;
+/// `MEMRIUM_ICONS_ANY_GPU=1` takes any card (to compare the two).
+pub fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let set = |name| std::env::var_os(name).is_some();
+        let card = if set("MEMRIUM_ICONS_CPU") {
+            Card::Never
+        } else if set("MEMRIUM_ICONS_ANY_GPU") {
+            Card::Any
+        } else {
+            Card::DedicatedWhen(|| crate::gpu::wants_discrete(crate::gpu::load_mode(), None, crate::gpu::on_ac()))
+        };
+        Engine::new(Settings { card, note: |text| eprintln!("[icons] {text}") })
+    })
+}
+
+/// The colour of the tinted looks: the accent of the desktop, until another is set.
+pub fn tint() -> [f32; 3] {
+    *ACCENT.lock().unwrap().get_or_insert_with(|| chebrium::theme::Appearance::load().accent)
+}
+
+/// Draw the tinted looks in `c` from now on. (A `Renderer` that is there already keeps its own `tint`.)
+pub fn set_tint(c: [f32; 3]) {
+    *ACCENT.lock().unwrap() = Some(c);
+}
+
+/// The clear style the settings of the clear looks are worked out for.
+pub fn clear_style() -> ClearStyle {
+    *CLEAR.lock().unwrap()
+}
+
+pub fn set_clear_style(style: ClearStyle) {
+    *CLEAR.lock().unwrap() = style;
+}
+
+/// What the clear and tinted looks are made of now.
+pub fn palette() -> Palette {
+    Palette { tint: tint(), clear: clear_style(), sharp: true }
+}
+
+/// `Palette::props` of the desktop's palette.
+pub fn effective_props(node: &Node, app: Appearance) -> Props {
+    palette().props(node, app)
+}
+
+/// `Palette::set_props` of the desktop's palette.
+pub fn set_node_props(node: &mut Node, app: Appearance, p: Props) {
+    palette().set_props(node, app, p)
+}
+
+/// `Palette::background` of the desktop's palette.
+pub fn background_for(doc: &IconDoc, app: Appearance) -> Background {
+    palette().background(doc, app)
+}
+
+/// `Palette::set_background` of the desktop's palette.
+pub fn set_background(doc: &mut IconDoc, app: Appearance, b: Background) {
+    palette().set_background(doc, app, b)
+}
+
+/// Where the user's tuning of the glass is kept, for the editor, the theme and the next session.
+fn tune_path() -> std::path::PathBuf {
+    chebrium::paths::config_dir().join("icon-glass")
+}
+
+/// The user's tuning of the glass (the reference where there is none). The clear style follows it from now on.
+pub fn load_tune() -> GlassTune {
+    let tune = GlassTune::from_text(&std::fs::read_to_string(tune_path()).unwrap_or_default());
+    set_clear_style(tune.clear_style());
+    tune
+}
+
+/// Keeps the tuning.
+pub fn save_tune(tune: &GlassTune) {
+    let path = tune_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, tune.to_text());
 }
 
 impl Renderer {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Renderer {
-        follow_desktop();
-        Renderer { engine: sommerso_engine::iconrender::Renderer::new(), redraw: false, sizes: None }
+        let mut r = sommerso_engine::iconrender::Renderer::new(engine());
+        r.tint = tint();
+        Renderer { engine: r, redraw: false, sizes: None }
     }
 
     /// See the engine's.
@@ -61,16 +146,9 @@ impl DerefMut for Renderer {
     }
 }
 
-/// See the engine's: the accent of the desktop, until another is set.
-pub fn tint() -> [f32; 3] {
-    follow_desktop();
-    sommerso_engine::iconrender::tint()
-}
-
-/// See the engine's: waits until the card can draw, `limit` at the most.
+/// `Engine::wait_for_card` of the desktop's engine.
 pub fn wait_for_card(limit: std::time::Duration) -> bool {
-    follow_desktop();
-    sommerso_engine::iconrender::wait_for_card(limit)
+    engine().wait_for_card(limit)
 }
 
 // ----------------------------------------------------------------------------------------------- the icon theme
@@ -313,8 +391,8 @@ fn write_pages(renderer: &mut Renderer, doc: &IconDoc, pages: &[Page]) -> Result
         d.name.clear();
         crate::icondoc::encode(&d)
     };
-    let own = hash_of(&[&|h| plain.hash(h), &|h| code_mark().hash(h), &|h| format!("{:?}", renderer.tune).hash(h), &|h| (renderer.flat, SHARP_TINT.load(std::sync::atomic::Ordering::Relaxed)).hash(h)]);
-    let accent = renderer.tint();
+    let own = hash_of(&[&|h| plain.hash(h), &|h| code_mark().hash(h), &|h| format!("{:?}", renderer.tune).hash(h), &|h| (renderer.flat, renderer.sharp_tint).hash(h)]);
+    let accent = renderer.palette().tint;
     let (mut wants, mut to, mut built) = (Vec::new(), Vec::new(), Built::default());
     for page in pages {
         let by_icon = page.out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(ICON_TINT_SUFFIX));
@@ -639,7 +717,7 @@ pub fn build_theme(docs: &[IconDoc], source: &str, out: &std::path::Path, redraw
     let (unique, copies) = split_aliases(docs);
     let aliases = family_aliases(docs, &copies, &|c| pack_links(source, c));
     let pages: Vec<Page> = THEME_LOOKS.iter().flat_map(|&(look, suffix)| pages_of(look, &look_dir(out, suffix))).collect();
-    let mut built = for_each_doc(&unique, GlassTune::load(), false, None, redraw, cancel, progress, |renderer, doc| {
+    let mut built = for_each_doc(&unique, load_tune(), false, None, redraw, cancel, progress, |renderer, doc| {
         write_pages(renderer, doc, &pages)
     })?;
     for (look, suffix) in THEME_LOOKS {
@@ -731,10 +809,10 @@ pub fn follow_accent(accent: [f32; 3]) {
 pub fn set_clear(style: ClearStyle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
-    let mut t = GlassTune::load();
+    let mut t = load_tune();
     t.clear = style;
     t.colour_clear = style == ClearStyle::Colour;
-    t.save();
+    save_tune(&t);
     set_clear_style(style);
     let out = theme_dir();
     if !THEME_LOOKS.iter().filter(|(look, _)| is_live_look(*look)).all(|(_, suffix)| look_dir(&out, suffix).join("index.theme").is_file()) {
@@ -762,7 +840,7 @@ pub fn set_clear(style: ClearStyle) {
             }
         }
         for sizes in theme_size_steps() {
-            let done = for_each_doc(&docs, GlassTune::load(), true, Some(sizes), false, &cancel, &|_, _| {}, |renderer, doc| {
+            let done = for_each_doc(&docs, load_tune(), true, Some(sizes), false, &cancel, &|_, _| {}, |renderer, doc| {
                 write_pages(renderer, doc, &pages)
             });
             match done {
@@ -799,7 +877,7 @@ fn retint(accent: [f32; 3], cancel: &dyn Fn() -> bool) -> Result<(), String> {
     let pages: Vec<Page> = THEME_LOOKS.iter().filter(|(look, suffix)| follows_accent(*look, suffix)).map(|&(look, suffix)| Page { look, bare: false, out: look_dir(&out, suffix) }).collect();
     let steps = theme_size_steps();
     for (k, sizes) in steps.into_iter().enumerate() {
-        for_each_doc(&docs, GlassTune::load(), true, Some(sizes), false, cancel, &|_, _| {}, |renderer, doc| {
+        for_each_doc(&docs, load_tune(), true, Some(sizes), false, cancel, &|_, _| {}, |renderer, doc| {
             write_pages(renderer, doc, &pages)
         })?;
         for (look, suffix) in THEME_LOOKS {

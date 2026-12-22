@@ -5,9 +5,8 @@
 //! The scene comes as flat lists: the boxes of every object's tree and its triangles one after another, the objects with
 //! what the shading needs of them, the ground (sharp, then blurred), the studio's lamps and one `Setup`.
 
-use biformis::Device;
-use std::sync::OnceLock;
-
+// (written for the WGSL that is made of it, with its operators spelled out)
+#[allow(clippy::assign_op_pattern, clippy::wrong_self_convention, clippy::manual_range_contains, clippy::needless_late_init, clippy::module_inception)]
 #[biformis::module]
 pub mod kernel {
     use biformis::{v3, v4, V3, V4};
@@ -945,53 +944,4 @@ pub mod kernel {
         let t = through / weight;
         [t.x, t.y, t.z]
     }
-}
-
-/// Whether 3D objects are traced on the dedicated card (once one big enough has been: false before).
-pub fn on_card() -> bool {
-    ON_CARD.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static ON_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Fewer rays than this are quicker on the processor than the trip to the card and back.
-const CARD_FROM: u64 = 150_000;
-/// ... and once the card is open.
-const CARD_OPEN_FROM: u64 = 30_000;
-
-/// Where `rays` rays in all are traced: the dedicated card when `card` allows it, the preset keeps the card on now and the
-/// work is worth the trip (the same rules as the icons drawn on the card), else the processor.
-pub fn device(card: bool, rays: u64) -> &'static Device {
-    static CPU: OnceLock<Device> = OnceLock::new();
-    static CARD: OnceLock<Option<&'static Device>> = OnceLock::new();
-    let cpu = || CPU.get_or_init(Device::cpu);
-    // (once the card is open a trip to it costs a millisecond or two, and a smaller call is worth it too: the rough
-    // pictures of an object being turned, which would otherwise go to the processor just as it is busiest)
-    let from = if matches!(CARD.get(), Some(Some(_))) { CARD_OPEN_FROM } else { CARD_FROM };
-    if !card || rays < from {
-        return cpu();
-    }
-    // (the card the icons are put together on, so that an icon with an object in it never leaves it)
-    let got = CARD.get_or_init(crate::iconrender::tracer);
-    // (the first time, the driver compiles the kernels for a few seconds: on the side, from now)
-    if let Some(d) = got {
-        ready_on(d);
-    }
-    ON_CARD.store(got.is_some(), std::sync::atomic::Ordering::Relaxed);
-    static TOLD: std::sync::Once = std::sync::Once::new();
-    TOLD.call_once(|| eprintln!("[icons] 3D objects traced on {}", got.as_ref().map_or("the processor".to_string(), |d| d.name())));
-    got.unwrap_or_else(cpu)
-}
-
-/// Whether the card `d` has both kernels compiled; if not, it does so on the side from now on.
-pub fn ready_on(d: &Device) -> bool {
-    let Device::Gpu(g) = d else { return false };
-    static WARM: std::sync::Once = std::sync::Once::new();
-    WARM.call_once(|| {
-        g.warm(&kernel::pixel::KERNEL);
-        g.warm(&kernel::light::KERNEL);
-    });
-    let ready = g.ready(&kernel::pixel::KERNEL) && g.ready(&kernel::light::KERNEL);
-    ON_CARD.fetch_or(ready, std::sync::atomic::Ordering::Relaxed);
-    ready
 }

@@ -8,16 +8,20 @@ use super::kernel::kernel::{to_linear, EYE, GROUND};
 use super::{Material, Solid};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::engine::Engine;
+use std::sync::{Arc, OnceLock};
 
 /// A square picture, premultiplied.
 #[derive(Clone, PartialEq)]
 pub struct Image {
+    /// its side in pixels
     pub n: usize,
+    /// row by row, sRGB and alpha
     pub pixels: Vec<[f32; 4]>,
 }
 
 impl Image {
+    /// An empty one.
     pub fn new(n: usize) -> Image {
         Image { n, pixels: vec![[0.0; 4]; n * n] }
     }
@@ -25,37 +29,13 @@ impl Image {
 
 /// What the tracer gives: the object, and how much each pixel of the ground under it is darkened (1 is not at all).
 pub struct Shot {
+    /// the object
     pub image: Image,
+    /// how much of the light reaches each pixel of the ground, per colour
     pub shadow: Vec<[f32; 3]>,
-    /// it was given up half done (`stop`): not to be shown nor kept
+    /// it was given up half done (`engine::Stop`): not to be shown nor kept
     pub cut: bool,
 }
-
-/// how many times the careful pictures being traced were given up (`stop`)
-static STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Give up the careful pictures being traced now (a rough one, drawn while an object is turned, is never given up): the
-/// editor calls it when the object is taken again, so that it does not wait for a picture that is out of date already.
-pub fn stop() {
-    STOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The count of `stop`s: a picture begun at one count and finished at another was given up.
-pub fn stops() -> u64 {
-    STOPS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-thread_local! {
-    /// the pictures this thread traces may be given up by `stop` (the editor's preview); others, as the pictures written
-    /// into the icon theme, are always finished
-    static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Let `stop` give up the pictures this thread traces from now on.
-pub fn stoppable(on: bool) {
-    STOPPABLE.with(|s| s.set(on));
-}
-
 
 /// The picture behind the object in linear light, sharp and blurred (for the rough materials).
 pub struct Ground {
@@ -66,6 +46,7 @@ pub struct Ground {
 }
 
 impl Ground {
+    /// What lies under an object, as it is drawn.
     pub fn new(picture: &Image) -> Ground {
         let pixels = picture.pixels.iter().map(|p| {
             let a = p[3];
@@ -144,7 +125,7 @@ struct Node {
     count: u32,
 }
 
-struct Tree {
+pub(crate) struct Tree {
     mesh: Mesh,
     nodes: Vec<Node>,
     order: Vec<u32>,
@@ -297,7 +278,7 @@ impl Lamp {
 
 /// The room the object stands in, as a photographer lights a product: a big soft box at the light, a wide one overhead,
 /// two narrow strips behind for the rims, a faint fill from the front; the walls fade from a light ceiling to a dark floor.
-struct Studio {
+pub(crate) struct Studio {
     lamps: Vec<Lamp>,
     /// where the key and top boxes are, for the shadows
     key: V,
@@ -334,6 +315,7 @@ struct Obj<'a> {
 }
 
 struct Scene<'a> {
+    engine: &'a Engine,
     /// the main object first, then what it holds
     objects: Vec<Obj<'a>>,
     ground: &'a Ground,
@@ -351,7 +333,7 @@ impl Scene<'_> {
     fn pack(&self) -> Packed {
         use biformis::{v3, v4};
         let clear = clear(&self.objects);
-        let (objects, flat) = flatten(&self.objects);
+        let (objects, flat) = flatten(self.engine, &self.objects);
         let n = self.ground.sharp.n;
         let mut ground: Vec<biformis::V4> = self.ground.sharp.pixels.iter().map(|p| v4(p[0], p[1], p[2], p[3])).collect();
         if clear {
@@ -364,7 +346,7 @@ impl Scene<'_> {
 
     /// The object over a grid of points `step` pixels apart over `x0..x1, y0..y1` (premultiplied sRGB); each point fills
     /// its `step` by `step` square of `out`. On the processor it goes in bands of rows, so that a picture given up
-    /// (`given_up`) stops soon. `device`: where to trace it, else as `kernel::device` decides.
+    /// (`given_up`) stops soon. `device`: where to trace it, else as `Engine::tracer` decides.
     fn pixels(&self, p: &Packed, out: &mut [[f32; 4]], (x0, x1, y0, y1): (usize, usize, usize, usize), step: usize, device: Option<&biformis::Device>, given_up: &dyn Fn() -> bool) {
         use super::kernel::kernel::pixel;
         let n = self.ground.sharp.n;
@@ -372,7 +354,7 @@ impl Scene<'_> {
         let (cols, rows) = ((x1 - gx).div_ceil(step), (y1 - gy).div_ceil(step));
         // (a pixel's rays: the samples, and some more for what glass bends and mirrors)
         let side = self.view.samples.clamp(1, 3) as u64;
-        let device = device.unwrap_or_else(|| super::kernel::device(self.view.card, (cols * rows) as u64 * side * side * 4));
+        let device = device.unwrap_or_else(|| self.engine.tracer(self.view.card, (cols * rows) as u64 * side * side * 4));
         // (on the processor in four bands: a picture given up stops within a quarter of its time)
         let band = if matches!(device, biformis::Device::Cpu(_)) { rows.div_ceil(4).max(16) } else { rows };
         let mut row = 0;
@@ -398,7 +380,7 @@ impl Scene<'_> {
 
     /// How much light from the studio reaches the ground under the object, per colour (1 is all of it), on a grid of points
     /// `step` pixels apart over `x0..x1, y0..y1`; each point fills its `step` by `step` square of `out`.
-    /// `device`: where to trace it, else as `kernel::device` decides.
+    /// `device`: where to trace it, else as `Engine::tracer` decides.
     fn shadow(&self, p: &Packed, out: &mut [[f32; 3]], (x0, x1, y0, y1): (usize, usize, usize, usize), step: usize, rays: u32, device: Option<&biformis::Device>) {
         use super::kernel::kernel::light;
         let n = self.ground.sharp.n;
@@ -407,7 +389,7 @@ impl Scene<'_> {
         let mut setup = p.setup;
         (setup.x0, setup.y0, setup.cols, setup.step, setup.rays) = (gx as u32, gy as u32, cols as u32, step as u32, rays);
         let count = (cols * rows) as u32;
-        let device = device.unwrap_or_else(|| super::kernel::device(self.view.card, count as u64 * rays as u64 * 3));
+        let device = device.unwrap_or_else(|| self.engine.tracer(self.view.card, count as u64 * rays as u64 * 3));
         let got = light::run(device, count, &p.flat.nodes, &p.flat.tris, &p.objects, &[setup]);
         for (i, l) in got.into_iter().enumerate() {
             let (x, y) = (gx + (i % cols) * step, gy + (i / cols) * step);
@@ -469,7 +451,7 @@ fn setup_of(studio: &Studio, view: &View, turn: [V; 3], n: usize, objects: usize
 
 /// The objects of a scene for the kernels, and their trees and triangles one after another (kept for the scenes drawn last:
 /// they are megabytes, and the same while an object is turned).
-fn flatten(objects: &[Obj]) -> (Vec<super::kernel::kernel::Object>, Arc<Flat>) {
+fn flatten(engine: &Engine, objects: &[Obj]) -> (Vec<super::kernel::kernel::Object>, Arc<Flat>) {
     use super::kernel::kernel::{Node, Object, Shade, Tri, CRYSTAL, GLASS, JELLY, METAL, PLASTIC};
     use biformis::{v3, v4};
     let v = |p: V| v3(p[0], p[1], p[2]);
@@ -512,17 +494,14 @@ fn flatten(objects: &[Obj]) -> (Vec<super::kernel::kernel::Object>, Arc<Flat>) {
         first_node += ob.tree.nodes.len() as u32;
         first_tri += ob.tree.mesh.corners.len() as u32;
     }
-    // (the trees are held with the lists, so that an address in the key stays its own)
-    type Kept = (u64, Vec<Arc<Tree>>, Arc<Flat>);
-    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
     let mut h = DefaultHasher::new();
     for ob in objects {
         (Arc::as_ptr(&ob.tree) as usize, ob.solid.colour.map(f32::to_bits)).hash(&mut h);
         ob.solid.parts.iter().for_each(|p| p.colour.map(f32::to_bits).hash(&mut h));
     }
     let key = h.finish();
-    if let Some((_, _, flat)) = KEPT.lock().unwrap().iter().find(|k| k.0 == key) {
-        return (out, flat.clone());
+    if let Some((_, flat)) = engine.kept().flats.get(&key) {
+        return (out, flat);
     }
     let mut flat = Flat { nodes: Vec::with_capacity(first_node as usize), tris: Vec::with_capacity(first_tri as usize), shades: Vec::with_capacity(first_tri as usize) };
     for (ob, (first_node, first_tri)) in objects.iter().zip(starts) {
@@ -542,11 +521,8 @@ fn flatten(objects: &[Obj]) -> (Vec<super::kernel::kernel::Object>, Arc<Flat>) {
         }));
     }
     let flat = Arc::new(flat);
-    let mut kept = KEPT.lock().unwrap();
-    if kept.len() >= 12 {
-        kept.remove(0);
-    }
-    kept.push((key, objects.iter().map(|o| o.tree.clone()).collect(), flat.clone()));
+    // (the trees are held with the lists, so that an address in the key stays its own)
+    let (_, flat) = engine.kept().flats.put(key, (objects.iter().map(|o| o.tree.clone()).collect(), flat));
     (out, flat)
 }
 
@@ -633,34 +609,30 @@ impl Tree {
 }
 
 /// The object with the drops of water on it. (The last few only: each touch of the spray makes another.)
-fn tree_of(s: &Solid) -> Arc<Tree> {
-    let base = dry_tree(s);
+fn tree_of(engine: &Engine, s: &Solid) -> Arc<Tree> {
+    let base = dry_tree(engine, s);
     if s.drops.is_empty() {
         return base;
     }
-    type Kept = (usize, Vec<[f32; 7]>, Arc<Tree>, Arc<Tree>);
-    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-    let mut kept = KEPT.lock().unwrap();
-    if let Some(k) = kept.iter().find(|k| k.0 == Arc::as_ptr(&base) as usize && k.1 == s.drops) {
-        return k.3.clone();
-    }
-    let tree = Arc::new(base.with(Tree::new(mesh::drops(&s.drops))));
-    if kept.len() >= 6 {
-        kept.remove(0);
-    }
-    kept.push((Arc::as_ptr(&base) as usize, s.drops.clone(), base, tree.clone()));
-    tree
+    engine
+        .kept()
+        .wet
+        .get_or((Arc::as_ptr(&base) as usize, s.drops.clone()), || {
+            let tree = Arc::new(base.with(Tree::new(mesh::drops(&s.drops))));
+            (base.clone(), tree)
+        })
+        .1
 }
 
 /// Where the object (without what lies on it) is under pixels of the picture `view` is of: the place on its surface and the
 /// way that faces, both in the object's own space.
-pub fn touch(solid: &Solid, view: &View, pixels: &[[f32; 2]]) -> Vec<Option<[V; 2]>> {
+pub fn touch(engine: &Engine, solid: &Solid, view: &View, pixels: &[[f32; 2]]) -> Vec<Option<[V; 2]>> {
     use super::kernel::kernel::nearest;
     use biformis::v3;
     let dry = Solid { drops: Vec::new(), inside: Vec::new(), ..solid.clone() };
     let turn = rotation(&dry);
-    let list = [Obj { tree: dry_tree(&dry), solid: &dry, ext: [0.0; 4] }];
-    let (objects, flat) = flatten(&list);
+    let list = [Obj { tree: dry_tree(engine, &dry), solid: &dry, ext: [0.0; 4] }];
+    let (objects, flat) = flatten(engine, &list);
     let own = |v: V| { let d = |r: V| mesh::dot(r, v); [d(turn[0]), d(turn[1]), d(turn[2])] };
     let eye = own([0.0, 0.0, EYE]);
     pixels
@@ -677,8 +649,7 @@ pub fn touch(solid: &Solid, view: &View, pixels: &[[f32; 2]]) -> Vec<Option<[V; 
 
 /// The triangles of an object and the tree over them, kept for the objects drawn last (turning and lighting them does not
 /// change their shape). Without its drops of water.
-fn dry_tree(s: &Solid) -> Arc<Tree> {
-    static KEPT: Mutex<Vec<(u64, Arc<Tree>)>> = Mutex::new(Vec::new());
+fn dry_tree(engine: &Engine, s: &Solid) -> Arc<Tree> {
     let mut h = DefaultHasher::new();
     (s.form as u8, s.depth.to_bits(), s.bevel.to_bits(), s.count, s.merge.to_bits(), s.seed).hash(&mut h);
     s.size.map(f32::to_bits).hash(&mut h);
@@ -693,31 +664,14 @@ fn dry_tree(s: &Solid) -> Arc<Tree> {
     s.points.iter().for_each(|p| p.map(f32::to_bits).hash(&mut h));
     s.faces.hash(&mut h);
     let key = h.finish();
-    let mut kept = KEPT.lock().unwrap();
-    if let Some((_, t)) = kept.iter().find(|k| k.0 == key) {
-        return t.clone();
-    }
-    let tree = Arc::new(Tree::new(mesh::build(s)));
-    // (enough for a scene: a jar and what is in it)
-    if kept.len() >= 32 {
-        kept.remove(0);
-    }
-    kept.push((key, tree.clone()));
-    tree
+    engine.kept().trees.get_or(key, || Arc::new(Tree::new(mesh::build(s))))
 }
 
-fn studio_for(light: f32) -> Arc<Studio> {
-    static KEPT: Mutex<Option<(u32, Arc<Studio>)>> = Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap();
-    if let Some((k, s)) = kept.as_ref() {
-        if *k == light.to_bits() {
-            return s.clone();
-        }
-    }
-    let a = light.to_radians();
-    let s = Arc::new(Studio::new(unit([a.cos(), a.sin(), 0.9])));
-    *kept = Some((light.to_bits(), s.clone()));
-    s
+fn studio_for(engine: &Engine, light: f32) -> Arc<Studio> {
+    engine.kept().studios.get_or(light.to_bits(), || {
+        let a = light.to_radians();
+        Arc::new(Studio::new(unit([a.cos(), a.sin(), 0.9])))
+    })
 }
 
 fn rotation(s: &Solid) -> [V; 3] {
@@ -732,12 +686,12 @@ fn rotation(s: &Solid) -> [V; 3] {
 }
 
 /// The main object and what it holds, each with how far it reaches on the screen.
-fn objects_of(solid: &Solid) -> Vec<Obj<'_>> {
+fn objects_of<'a>(engine: &Engine, solid: &'a Solid) -> Vec<Obj<'a>> {
     let turn = rotation(solid);
     std::iter::once(solid)
         .chain(solid.inside.iter())
         .map(|s| {
-            let tree = tree_of(s);
+            let tree = tree_of(engine, s);
             let mut e = [f32::MAX, f32::MIN, f32::MAX, f32::MIN];
             for p in tree.mesh.corners.iter().flatten() {
                 let w = [0, 1].map(|k| turn[0][k] * p[0] + turn[1][k] * p[1] + turn[2][k] * p[2]);
@@ -826,12 +780,12 @@ pub(crate) fn soft_radius(n: usize) -> usize {
 }
 
 /// What the card has to do for the object in a picture `n` wide; None: it is out of the picture.
-pub(crate) fn plan(solid: &Solid, view: &View, n: usize) -> Option<Plan> {
-    let objects = objects_of(solid);
+pub(crate) fn plan(engine: &Engine, solid: &Solid, view: &View, n: usize) -> Option<Plan> {
+    let objects = objects_of(engine, solid);
     let g = grid(&objects, view, n)?;
-    let studio = studio_for(solid.light);
+    let studio = studio_for(engine, solid.light);
     let clear = clear(&objects);
-    let (list, flat) = flatten(&objects);
+    let (list, flat) = flatten(engine, &objects);
     let points = |x: (usize, usize), y: (usize, usize), step: usize| {
         let (gx, gy) = (x.0 / step * step, y.0 / step * step);
         Points { x: gx as u32, y: gy as u32, cols: (x.1 - gx).div_ceil(step) as u32, rows: (y.1 - gy).div_ceil(step) as u32, step: step as u32 }
@@ -851,18 +805,16 @@ pub(crate) fn plan(solid: &Solid, view: &View, n: usize) -> Option<Plan> {
 
 /// The object alone (premultiplied, its alpha the part of each pixel it covers) as it looks in front of `ground`, and the
 /// shadow it casts on that ground.
-pub fn render(solid: &Solid, ground: &Ground, view: &View) -> Shot {
+pub fn render(engine: &Engine, solid: &Solid, ground: &Ground, view: &View, given_up: &dyn Fn() -> bool) -> Shot {
     let n = ground.sharp.n;
-    let studio = studio_for(solid.light);
-    let scene = Scene { objects: objects_of(solid), ground, studio: &studio, view: *view, turn: rotation(solid) };
+    let studio = studio_for(engine, solid.light);
+    let scene = Scene { engine, objects: objects_of(engine, solid), ground, studio: &studio, view: *view, turn: rotation(solid) };
     let mut image = Image::new(n);
     let mut shadow = vec![[1.0f32; 3]; n * n];
     let Some(g) = grid(&scene.objects, view, n) else { return Shot { image, shadow, cut: false } };
     let ((x0, x1), (y0, y1), (sx0, sx1), (sy0, sy1)) = (g.x, g.y, g.sx, g.sy);
     let rough = view.samples == 0;
-    let begun = stops();
-    let stoppable = STOPPABLE.with(|s| s.get());
-    let given_up = || stoppable && !rough && stops() != begun;
+    let given_up = || !rough && given_up();
     let packed = scene.pack();
     scene.pixels(&packed, &mut image.pixels, (x0, x1, y0, y1), g.step, None, &given_up);
     if view.shadow && !given_up() {
@@ -1028,16 +980,16 @@ mod tests {
         // stripes, for the glass to bend
         let mut img = Image::new(n);
         for (i, p) in img.pixels.iter_mut().enumerate() {
-            let stripe = (i / n) / (n / 8) % 2 == 0;
+            let stripe = ((i / n) / (n / 8)).is_multiple_of(2);
             *p = if stripe { [0.9, 0.3, 0.35, 1.0] } else { [0.2, 0.25, 0.4, 1.0] };
         }
         Ground::new(&img)
     }
 
-    fn scene<'a>(solid: &'a Solid, ground: &'a Ground, studio: &'a Studio, samples: u32) -> Scene<'a> {
+    fn scene<'a>(engine: &'a Engine, solid: &'a Solid, ground: &'a Ground, studio: &'a Studio, samples: u32) -> Scene<'a> {
         let n = ground.sharp.n as f32;
         let view = View { centre: [n / 2.0, n / 2.0], unit: n * 0.35, samples, plate: [0.0, n], card: false, shadow: true };
-        Scene { objects: objects_of(solid), ground, studio, view, turn: rotation(solid) }
+        Scene { engine, objects: objects_of(engine, solid), ground, studio, view, turn: rotation(solid) }
     }
 
     fn solids() -> Vec<(&'static str, Solid)> {
@@ -1060,13 +1012,14 @@ mod tests {
     /// processor draws but for a few pixels on the edges of triangles (a ray that grazes one may meet it or not).
     #[test]
     fn every_card_draws_what_the_processor_draws() {
+        let engine = &Engine::on_processor();
         let n = 96;
         let g = ground(n);
         let cards: Vec<biformis::Device> = biformis::Device::gpus().into_iter().filter(|d| matches!(d, biformis::Device::Gpu(g) if !g.software())).collect();
         for (name, solid) in solids() {
-            let studio = studio_for(solid.light);
+            let studio = studio_for(engine, solid.light);
             for samples in [0, 2] {
-                let scene = scene(&solid, &g, &studio, samples);
+                let scene = scene(engine, &solid, &g, &studio, samples);
                 let packed = scene.pack();
                 let mut want = vec![[0.0f32; 4]; n * n];
                 scene.pixels(&packed, &mut want, (0, n, 0, n), 1, Some(&biformis::Device::cpu()), &|| false);
@@ -1082,15 +1035,16 @@ mod tests {
     }
 
     /// How long the pixels take on the processor and on the dedicated card, three calls in a row:
-    /// `cargo test --release -p memrium-core --lib solid::trace::tests::timings -- --ignored --nocapture`
+    /// `cargo test --release -p sommerso-engine --lib solid::trace::tests::timings -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn timings() {
+        let engine = &Engine::on_processor();
         for n in [256, 512] {
             let g = ground(n);
             for (name, solid) in solids() {
-                let studio = studio_for(solid.light);
-                let scene = scene(&solid, &g, &studio, 2);
+                let studio = studio_for(engine, solid.light);
+                let scene = scene(engine, &solid, &g, &studio, 2);
                 let packed = scene.pack();
                 let mut new = vec![[0.0f32; 4]; n * n];
                 let devices = [biformis::Device::cpu()].into_iter().chain(biformis::Device::dedicated()).chain(biformis::Device::both()).collect::<Vec<_>>();
@@ -1113,10 +1067,11 @@ mod tests {
     }
 
     /// All the scenes six times over, as a sheet of icons calls them, on the processor, the card and both (which learns
-    /// as it goes): `cargo test --release -p memrium-core --lib solid::trace::tests::rounds -- --ignored --nocapture`
+    /// as it goes): `cargo test --release -p sommerso-engine --lib solid::trace::tests::rounds -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn rounds() {
+        let engine = &Engine::on_processor();
         let n = 512;
         let g = ground(n);
         let scenes: Vec<_> = solids().into_iter().map(|(_, solid)| (solid.light, solid)).collect();
@@ -1124,11 +1079,11 @@ mod tests {
         for d in &devices {
             d.wait_ready(&super::super::kernel::kernel::pixel::KERNEL, std::time::Duration::from_secs(60));
             let mut out = vec![[0.0f32; 4]; n * n];
-            let built: Vec<_> = scenes.iter().map(|(light, solid)| (studio_for(*light), solid)).collect();
+            let built: Vec<_> = scenes.iter().map(|(light, solid)| (studio_for(engine, *light), solid)).collect();
             let mut total = std::time::Duration::ZERO;
             for round in 0..6 {
                 for (studio, solid) in &built {
-                    let scene = scene(solid, &g, studio, 2);
+                    let scene = scene(engine, solid, &g, studio, 2);
                     let packed = scene.pack();
                     let t = std::time::Instant::now();
                     scene.pixels(&packed, &mut out, (0, n, 0, n), 1, Some(d), &|| false);
@@ -1145,6 +1100,7 @@ mod tests {
     /// as on the processor (the one kernel in `kernel.rs`).
     #[test]
     fn the_shadow_is_the_same_on_the_processor_and_every_card() {
+        let engine = &Engine::on_processor();
         let n = 256;
         let mut img = Image::new(n);
         for p in img.pixels.iter_mut() {
@@ -1153,8 +1109,8 @@ mod tests {
         let ground = Ground::new(&img);
         let ball = Solid { colour: [0.1, 0.9, 0.2], at: [0.3, 0.0, 0.0], ..Solid::held(Form::Sphere) };
         let solid = Solid { material: Material::Crystal, colour: [0.9, 0.5, 0.3], inside: vec![ball], ..Solid::of(Form::Cube) };
-        let studio = studio_for(solid.light);
-        let scene = scene(&solid, &ground, &studio, 2);
+        let studio = studio_for(engine, solid.light);
+        let scene = scene(engine, &solid, &ground, &studio, 2);
         let packed = scene.pack();
         let (area, step, rays) = ((20, 236, 30, 250), 2, 12);
         let mut want = vec![[1.0f32; 3]; n * n];
@@ -1178,23 +1134,24 @@ mod tests {
     /// spot of a wet object looks as it did dry.
     #[test]
     fn a_wet_object_faces_outwards_and_stays_itself_between_the_drops() {
+        let engine = &Engine::on_processor();
         for form in Form::BUILT_IN {
             let dry = Solid { material: Material::Crystal, rough: 0.0, dispersion: 0.0, ..Solid::of(form) };
             let view = View { centre: [64.0; 2], unit: 55.0, samples: 1, plate: [0.0, 128.0], card: false, shadow: false };
-            let spots = touch(&dry, &view, &[[64.0, 90.0], [100.0, 64.0], [64.0, 64.0]]);
+            let spots = touch(engine, &dry, &view, &[[64.0, 90.0], [100.0, 64.0], [64.0, 64.0]]);
             let mut wet = dry.clone();
             for [at, up] in spots.into_iter().flatten() {
                 assert!(wet.wet(at, up, 0.03));
             }
             assert!(!wet.drops.is_empty(), "{form:?} is touched");
-            let tree = tree_of(&wet);
+            let tree = tree_of(engine, &wet);
             let wrong = tree.inward().iter().filter(|i| **i).count();
             // (a drop's underside is in the glass, and is not counted out of it)
             let under = tree.mesh.part.iter().filter(|p| **p == mesh::WET).count();
             assert!(wrong <= under + tree.mesh.corners.len() / 200, "{form:?}: {wrong} of {} face in", tree.mesh.corners.len());
             let mut img = Image::new(128);
             img.pixels.fill([0.5, 0.6, 0.7, 1.0]);
-            let shot = |s: &Solid| render(s, &Ground::new(&img), &view).image.pixels;
+            let shot = |s: &Solid| render(engine, s, &Ground::new(&img), &view, &|| false).image.pixels;
             let (a, b) = (shot(&dry), shot(&wet));
             let changed = a.iter().zip(&b).filter(|(a, b)| (0..4).any(|c| (a[c] - b[c]).abs() > 0.06)).count();
             assert!(changed < 128 * 128 / 6, "{form:?}: {changed} pixels are not as they were");

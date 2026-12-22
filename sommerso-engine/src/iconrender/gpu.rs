@@ -3,13 +3,11 @@
 //! them together are compute passes, all of one icon in one submission, and only the finished picture comes back. Several pictures (an icon in every
 //! look and size, for a theme) go in one submission too (`Renderer::render_many`).
 //!
-//! Only a dedicated card is used, and only when the GPU preset (gpu.toml) would start a program on it now: an integrated one
-//! is slower at this than the processor's cores (Intel UHD of a 12450HX: 42 s for the whole theme, the processor 27 s, an
-//! RTX 3050 6 s). The decision is made once, when a program first draws an icon. `MEMRIUM_ICONS_CPU=1` keeps the drawing on
-//! the processor; `MEMRIUM_ICONS_ANY_GPU=1` takes any card (to compare the two).
+//! Which card is used, if any, is the engine's to say (`engine::Card`). An integrated one is slower at this than the
+//! processor's cores (Intel UHD of a 12450HX: 42 s for a theme of 500 icons, the processor 27 s, an RTX 3050 6 s).
 
 use super::*;
-use std::sync::OnceLock;
+use crate::engine::Shelf;
 
 /// The parameters of one pass, as glass.wgsl's `Params`.
 #[repr(C)]
@@ -116,9 +114,10 @@ enum Pass {
     Cast,
     Darken,
     SolidEdge,
+    BlurStripA,
 }
 
-const ENTRIES: [&str; 32] = ["zero", "copy", "place", "plate", "transform", "mask_mul", "blur", "blur_row", "hill", "bevel_slope", "glow", "shadow", "frost", "bend_behind", "inner_bend", "put_layer", "bevel", "specular", "pack", "fringe", "blur_row_a", "blur_a", "take_alpha", "copy_alpha", "rows", "ground", "hue_rows", "hue", "object", "cast_shadow", "darken", "solid_edge"];
+const ENTRIES: [&str; 33] = ["zero", "copy", "place", "plate", "transform", "mask_mul", "blur", "blur_row", "hill", "bevel_slope", "glow", "shadow", "frost", "bend_behind", "inner_bend", "put_layer", "bevel", "specular", "pack", "fringe", "blur_row_a", "blur_a", "take_alpha", "copy_alpha", "rows", "ground", "hue_rows", "hue", "object", "cast_shadow", "darken", "solid_edge", "blur_strip_a"];
 
 // the planes of a render: the layer being put on, two for the blur, the slope of the glass, the slope of the bevel, one for
 // what is blurred or copied, then the pictures being drawn on (the icon, and one for each group drawn on its own inside another)
@@ -135,7 +134,14 @@ const ALPHAS: u64 = 5;
 const AB1: u32 = 3;
 const AB2: u32 = 4;
 
-struct Gpu {
+/// Alphas a job asks to be kept (`Wanted`) are planes numbered from here, until `Alphas::settle` says where they are.
+const KEPT: u32 = 1 << 16;
+
+/// The most room the kept alphas take on the card, in bytes.
+const KEPT_ROOM: u64 = 256 << 20;
+
+/// The card, with all that is ready on it.
+pub(crate) struct Gpu {
     name: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -143,57 +149,43 @@ struct Gpu {
     pipelines: Vec<wgpu::ComputePipeline>,
     max_buffer: u64,
     /// the same card for the 3D tracer's kernels
-    tracer: biformis::Device,
+    pub tracer: biformis::Device,
+    compiled: std::sync::Once,
+    /// two jobs on the card at a time, one being drawn and the next one already sent, so that it does not stand idle while a
+    /// result is read back; more waiting on it at once spin in the driver and slow everything down. Of the threads of a theme
+    /// build one more waits for its turn, and the others go on on the processor
+    turns: [std::sync::Mutex<Option<Ctx>>; TURN_COUNT],
+    /// the threads that have a job there or wait for their turn
+    waiting: std::sync::atomic::AtomicUsize,
+    /// the trees and triangles of the objects drawn last, on the card (by their address, held with them)
+    solids: Shelf<usize, (Arc<crate::solid::Flat>, Arc<[wgpu::Buffer; 3]>)>,
 }
 
-/// The card the icons are drawn on, for the 3D tracer.
-pub(super) fn tracer() -> Option<&'static biformis::Device> {
-    gpu().map(|g| &g.tracer)
-}
-
-/// Asked once, before the card is first used (see `card_only_when`).
-static ALLOWED: OnceLock<fn() -> bool> = OnceLock::new();
-
-/// The dedicated card is used only if `ask` says so (on battery it may better sleep). To be said before the first picture is
-/// drawn; without it the card is used when there is one.
-pub fn card_only_when(ask: fn() -> bool) {
-    let _ = ALLOWED.set(ask);
-}
-
-fn gpu() -> Option<&'static Gpu> {
-    static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        if std::env::var_os("MEMRIUM_ICONS_CPU").is_some() {
-            return None;
-        }
-        let made = Gpu::new();
-        match &made {
-            Ok(g) => eprintln!("[icons] drawing on {}", g.name),
-            Err(e) => eprintln!("[icons] drawing on the processor: {e}"),
-        }
-        made.ok()
-    })
-    .as_ref()
+/// What a device must be asked for with, of what `adapter` has.
+pub(crate) fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let has = adapter.limits();
+    wgpu::Limits { max_storage_buffer_binding_size: has.max_storage_buffer_binding_size, max_buffer_size: has.max_buffer_size, ..wgpu::Limits::default() }
 }
 
 impl Gpu {
-    fn new() -> Result<Gpu, String> {
+    /// The dedicated card, or `any` there is.
+    pub fn new(any: bool) -> Result<Gpu, String> {
         // (Vulkan only: the dedicated card is reached through it, and asking for every backend loads the GL drivers too,
         // which takes longer than drawing a whole icon)
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
-        // (`MEMRIUM_ICONS_ANY_GPU=1`: any card, the integrated one too, to check the passes against the processor's)
-        let any = std::env::var_os("MEMRIUM_ICONS_ANY_GPU").is_some();
-        if !any && ALLOWED.get().is_some_and(|ask| !ask()) {
-            return Err("the program keeps the dedicated card off now".into());
-        }
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).map_err(|e| e.to_string())?;
         let info = adapter.get_info();
         if !any && info.device_type != wgpu::DeviceType::DiscreteGpu {
             return Err(format!("no dedicated graphics card ({} is slower at this than the processor)", info.name));
         }
-        let limits = adapter.limits();
-        let required = wgpu::Limits { max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size, max_buffer_size: limits.max_buffer_size, ..wgpu::Limits::default() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("icons"), required_limits: required.clone(), ..Default::default() })).map_err(|e| e.to_string())?;
+        let required = limits(&adapter);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("icons"), required_limits: required, ..Default::default() })).map_err(|e| e.to_string())?;
+        Ok(Gpu::on(device, queue, info))
+    }
+
+    /// The card of a program that has opened it already.
+    pub fn on(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Gpu {
+        let has = device.limits();
         // (without the count wgpu adds to every loop to break an endless one)
         // SAFETY: the loops of glass.wgsl all count up to a bound; the indexes stay checked
         let checks = wgpu::ShaderRuntimeChecks { force_loop_bounding: false, ..wgpu::ShaderRuntimeChecks::checked() };
@@ -216,7 +208,61 @@ impl Gpu {
         // (the blurs write the rows they keep in the group's memory before they read them: no need to clear it first)
         let pipelines = ENTRIES.iter().map(|e| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &module, entry_point: Some(e), compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() }, cache: None })).collect();
         let tracer = biformis::Device::Gpu(biformis::Gpu::on(device.clone(), queue.clone(), info.clone()));
-        Ok(Gpu { tracer, name: info.name, max_buffer: (required.max_storage_buffer_binding_size as u64).min(required.max_buffer_size), device, queue, layout, pipelines })
+        Gpu { tracer, name: info.name, max_buffer: (has.max_storage_buffer_binding_size as u64).min(has.max_buffer_size), device, queue, layout, pipelines, compiled: std::sync::Once::new(), turns: Default::default(), waiting: Default::default(), solids: Shelf::new(12) }
+    }
+
+    /// An empty square texture for a live picture.
+    pub fn texture(&self, side: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live picture"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        })
+    }
+
+    /// Puts a picture the processor has drawn into a texture of its size.
+    pub fn fill(&self, texture: &wgpu::Texture, img: &RgbaImage) {
+        self.queue.write_texture(texture.as_image_copy(), img.as_raw(), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width() * 4), rows_per_image: None }, texture.size());
+    }
+
+    /// A texture's pixels, for the tests.
+    #[cfg(test)]
+    pub fn read(&self, texture: &wgpu::Texture) -> Vec<u8> {
+        let (n, row) = (texture.width(), row_of(texture.width()) * 4);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * n) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } }, texture.size());
+        self.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        self.device.poll(wgpu::PollType::Wait).unwrap();
+        let all = buf.slice(..).get_mapped_range();
+        all.chunks(row as usize).flat_map(|r| r[..n as usize * 4].to_vec()).collect()
+    }
+
+    /// The card's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the tracer's kernels are compiled; if not, the card does so on the side from now on.
+    pub fn traces(&self) -> bool {
+        use crate::solid::kernels::{light, pixel};
+        let biformis::Device::Gpu(t) = &self.tracer else { return false };
+        self.compiled.call_once(|| {
+            t.warm(&pixel::KERNEL);
+            t.warm(&light::KERNEL);
+        });
+        t.ready(&pixel::KERNEL) && t.ready(&light::KERNEL)
+    }
+
+    /// Whether a thread of a theme build that came with a job now would be sent away (see `run`).
+    pub fn busy(&self) -> bool {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > TURN_COUNT
     }
 }
 
@@ -249,8 +295,152 @@ struct Snap {
     planes: wgpu::Buffer,
 }
 
+/// The blurred alpha of a layer. It hangs on where the layer is and on nothing of the light, so it stays on the card for the
+/// next picture: with the light moving, three quarters of the time went to blurring the same shapes again.
+struct Wanted {
+    /// the raster (by its address), its place and how much it is blurred
+    key: u64,
+    /// what `key` names by its address
+    held: Vec<Piece>,
+    /// the plane it goes to when there is no room to keep it
+    spare: u32,
+    /// the passes that make it
+    made_by: std::ops::Range<usize>,
+}
+
+struct Kept {
+    key: u64,
+    #[allow(dead_code)]
+    held: Vec<Piece>,
+    used: u64,
+}
+
+/// The kept alphas of a context: planes of its `alphas` after the first `ALPHAS`.
+#[derive(Default)]
+struct Alphas {
+    n: u32,
+    slots: Vec<Option<Kept>>,
+    clock: u64,
+    /// those the job at hand makes, and with which pass
+    fresh: Vec<(usize, usize)>,
+}
+
+impl Alphas {
+    /// How many planes there are to keep `n` x `n` alphas in, of `wanted`.
+    fn room(n: u32, wanted: usize) -> u64 {
+        (KEPT_ROOM / (n as u64 * n as u64 * 4)).min(wanted as u64)
+    }
+
+    /// Gives every alpha the job wants its plane, and drops the passes that make what is there already. Returns for each
+    /// pass left a mark of the alphas it names.
+    fn settle(&mut self, job: &mut Job, slots: usize) -> Vec<u64> {
+        if self.n != job.n || self.slots.len() != slots {
+            (self.n, self.slots) = (job.n, (0..slots).map(|_| None).collect());
+        }
+        self.clock += 1;
+        self.fresh.clear();
+        let wanted = std::mem::take(&mut job.wanted);
+        let at: HashMap<u64, usize> = self.slots.iter().enumerate().filter_map(|(k, s)| Some((s.as_ref()?.key, k))).collect();
+        for w in &wanted {
+            if let Some(s) = at.get(&w.key).and_then(|&k| self.slots[k].as_mut()) {
+                s.used = self.clock;
+            }
+        }
+        // (the ones not used the longest go first, and none that this picture uses)
+        let mut free: Vec<usize> = (0..slots).filter(|&k| self.slots[k].as_ref().is_none_or(|s| s.used != self.clock)).collect();
+        free.sort_by_key(|&k| std::cmp::Reverse(self.slots[k].as_ref().map_or(0, |s| s.used)));
+        let mut drop = vec![false; job.ops[0].len()];
+        let mut planes = Vec::with_capacity(wanted.len());
+        let mut keys = Vec::with_capacity(wanted.len());
+        let mut making = std::collections::HashSet::new();
+        for w in wanted {
+            keys.push(w.key);
+            if let Some(&k) = at.get(&w.key).filter(|&&k| self.slots[k].as_ref().is_some_and(|s| s.key == w.key)) {
+                drop[w.made_by].fill(true);
+                planes.push(ALPHAS as u32 + k as u32);
+                continue;
+            }
+            // (twice in one picture: made twice, as the first may be under what is not drawn again)
+            let slot = if making.insert(w.key) { free.pop() } else { None };
+            planes.push(slot.map_or(w.spare, |k| {
+                self.fresh.push((k, w.made_by.end - 1));
+                self.slots[k] = Some(Kept { key: w.key, held: w.held, used: self.clock });
+                ALPHAS as u32 + k as u32
+            }));
+        }
+        // the passes left, with the planes' own numbers
+        let mut now = vec![0; drop.len()];
+        let mut marks = Vec::new();
+        let ops = std::mem::take(&mut job.ops[0]);
+        for (k, (pass, mut p)) in ops.into_iter().enumerate() {
+            now[k] = marks.len();
+            if drop[k] {
+                continue;
+            }
+            let mut mark = 0;
+            for f in [&mut p.dst, &mut p.src, &mut p.src2, &mut p.src3, &mut p.src4] {
+                // (`Pack` has places in `data` there)
+                if *f >= KEPT && pass != Pass::Pack {
+                    let k = (*f - KEPT) as usize;
+                    mark = hash_of(&[&|h| (mark, keys[k]).hash(h)]);
+                    *f = planes[k];
+                }
+            }
+            job.ops[0].push((pass, p));
+            marks.push(mark);
+        }
+        for f in &mut self.fresh {
+            f.1 = now[f.1];
+        }
+        marks
+    }
+
+    /// The passes before `from` are not drawn: what they were to make is not there.
+    fn skipped(&mut self, from: usize) {
+        for (slot, pass) in std::mem::take(&mut self.fresh) {
+            if pass < from {
+                self.slots[slot] = None;
+            }
+        }
+    }
+}
+
+/// Something a job reads on the card: rasters (RGBA, 8 bits a channel) and masks (f32).
+#[derive(Clone)]
+enum Piece {
+    Picture(Arc<RgbaImage>),
+    Mask(Arc<Vec<f32>>),
+    /// one of the two blurs of a plate's mask
+    Edge(super::Blurs, bool),
+}
+
+impl Piece {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Piece::Picture(p) => p.as_raw(),
+            Piece::Mask(m) => bytemuck::cast_slice(m),
+            Piece::Edge(b, second) => bytemuck::cast_slice(if *second { &b.1 } else { &b.0 }),
+        }
+    }
+
+    fn address(&self) -> usize {
+        self.bytes().as_ptr() as usize
+    }
+
+    fn held(self) -> Arc<dyn std::any::Any + Send + Sync> {
+        match self {
+            Piece::Picture(p) => p,
+            Piece::Mask(m) => m,
+            Piece::Edge(b, _) => b,
+        }
+    }
+}
+
 /// The buffers a job is drawn in.
 struct Ctx {
+    alphas: Alphas,
+    /// what lies in `data`, and where, when it was sent for a picture drawn alone
+    there: Vec<(u32, Piece)>,
     snap: Option<Snap>,
     /// the passes of the last big picture drawn alone, and what their signatures name by its address
     last: Vec<u64>,
@@ -303,7 +493,7 @@ impl Ctx {
                 wgpu::BindGroupEntry { binding: 7, resource: shade.as_entire_binding() },
             ],
         });
-        Ctx { snap: None, last: Vec::new(), held: Held::default(), size, peaks, data, params, out, read, planes, shot, shade, bind }
+        Ctx { alphas: Alphas::default(), there: Vec::new(), snap: None, last: Vec::new(), held: Held::default(), size, peaks, data, params, out, read, planes, shot, shade, bind }
     }
 
     fn fits(&self, n: &Need) -> bool {
@@ -319,11 +509,19 @@ pub(super) struct Job {
     n: u32,
     /// the passes of each picture
     ops: Vec<Vec<(Pass, Params)>>,
-    /// rasters (RGBA, 8 bits a channel) and masks (f32), in u32 words
-    data: Vec<u8>,
-    /// what lies in `data` already, by its address, and where (kept, so that the address stays its own): the looks of an
-    /// icon share most of their rasters
-    sent: HashMap<usize, (u32, Arc<dyn std::any::Any + Send + Sync>)>,
+    /// what the passes read, and where in `data` it goes (in u32 words)
+    pieces: Vec<(u32, Piece)>,
+    /// ... and how long that is
+    words: u32,
+    /// the same by the pieces' addresses: the looks of an icon share most of their rasters
+    sent: HashMap<usize, u32>,
+    /// one picture that the next one will be much like (in the editor, or live): the card keeps what it can of it
+    pub alone: bool,
+    /// the layer being drawn, when its alpha is that of a raster or mask at a place: a mark of it
+    shape: Option<(u64, Vec<Piece>)>,
+    wanted: Vec<Wanted>,
+    /// the plate's mask, where `mask_off` is
+    mask: Option<Arc<Vec<f32>>>,
     peaks: u32,
     mask_off: Option<u32>,
     /// the first and the one past the last row the layer being drawn covers (None: only the card can say, as of a group)
@@ -331,13 +529,24 @@ pub(super) struct Job {
     /// the pictures: where each starts in the card's result (in pixels) and its side
     outs: Vec<(u32, u32)>,
     out_len: u32,
+    /// where in `data` the picture behind goes, for one that is on the card
+    behind_at: Option<u32>,
     /// how many vec4s the planes of each picture take
     rooms: Vec<u64>,
     /// the 3D objects in them
     solids: Vec<crate::solid::Plan>,
 }
 
+/// The length in pixels of a row of a picture `n` wide as a texture is copied: whole 256 bytes.
+fn row_of(n: u32) -> u32 {
+    n.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4)
+}
+
 impl Job {
+    pub fn is_empty(&self) -> bool {
+        self.outs.is_empty()
+    }
+
     fn base(&self) -> Params {
         Params { n: self.n, has_mask: 0, mask_off: self.mask_off.unwrap_or(0), ..Params::default() }
     }
@@ -358,23 +567,40 @@ impl Job {
         self.op(Pass::Copy, p);
     }
 
-    /// Where `bytes`, which `owner` holds, are in `data`: put there unless they are already.
-    fn put(&mut self, bytes: &[u8], owner: Arc<dyn std::any::Any + Send + Sync>) -> u32 {
-        let off = self.words();
-        let (at, _) = self.sent.entry(bytes.as_ptr() as usize).or_insert((off, owner));
-        if *at == off {
-            self.data.extend_from_slice(bytes);
+    /// Where `piece` is in `data`: put there unless it is already.
+    fn put(&mut self, piece: Piece) -> u32 {
+        let off = self.words;
+        let at = *self.sent.entry(piece.address()).or_insert(off);
+        if at == off {
+            self.words += (piece.bytes().len() / 4) as u32;
+            self.pieces.push((off, piece));
         }
-        *at
+        at
     }
 
-    fn words(&self) -> u32 {
-        (self.data.len() / 4) as u32
+    /// The layer being drawn is `pieces` at a place (`at`): its blurred alpha can be kept.
+    fn shape_is(&mut self, pieces: Vec<Piece>, at: impl Hash) {
+        self.shape = self.alone.then(|| (hash_of(&[&|h| {
+            pieces.iter().for_each(|p| p.address().hash(h));
+            at.hash(h);
+        }]), pieces));
+    }
+
+    /// What a program has behind its picture, on plane ACC: the card copies it into the room made here (`draw`).
+    fn place_behind(&mut self) {
+        static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let (off, m) = (self.words, row_of(self.n));
+        self.words += m * self.n;
+        self.behind_at = Some(off);
+        // (never the same pass as the last time: what is there now is not known here)
+        let frame = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = Params { dst: ACC, m, data_off: off, _pad: frame, ..self.base() };
+        self.op(Pass::Place, p);
     }
 
     /// `img` (straight alpha) on plane `dst`, its top left corner at `at`; `cut`: by the plate's mask.
     fn place(&mut self, img: &Arc<RgbaImage>, at: [i32; 2], dst: u32, cut: bool) {
-        let off = self.put(img.as_raw(), img.clone());
+        let off = self.put(Piece::Picture(img.clone()));
         let p = Params { dst, m: img.width(), data_off: off, at_x: at[0], at_y: at[1], has_mask: cut as u32, ..self.base() };
         self.op(Pass::Place, p);
     }
@@ -384,9 +610,19 @@ impl Job {
         self.blur_by(src, dst, sigma, [Pass::Copy, Pass::BlurRow, Pass::Blur]);
     }
 
-    /// `blur` on the planes of alpha.
-    fn blur_alpha(&mut self, src: u32, dst: u32, sigma: f32) {
-        self.blur_by(src, dst, sigma, [Pass::CopyAlpha, Pass::BlurRowA, Pass::BlurA]);
+    /// The alpha of the layer blurred, and the plane it is on: `spare`, or one of its own that the card keeps.
+    fn blur_alpha(&mut self, spare: u32, sigma: f32) -> u32 {
+        let steps = [Pass::CopyAlpha, Pass::BlurRowA, Pass::BlurA];
+        let Some((shape, held)) = self.shape.clone() else {
+            self.blur_by(LAYER, spare, sigma, steps);
+            return spare;
+        };
+        let dst = KEPT + self.wanted.len() as u32;
+        let count = |j: &Job| j.ops.last().map_or(0, Vec::len);
+        let from = count(self);
+        self.blur_by(LAYER, dst, sigma, steps);
+        self.wanted.push(Wanted { key: hash_of(&[&|h| (shape, sigma.to_bits()).hash(h)]), held, spare, made_by: from..count(self) });
+        dst
     }
 
     fn blur_by(&mut self, src: u32, dst: u32, sigma: f32, [copy, row, one]: [Pass; 3]) {
@@ -399,6 +635,7 @@ impl Job {
         let r = bw / 2;
         // (each pass turns the picture over: across, then down)
         if self.n <= if row == Pass::BlurRowA { 2048 } else { 512 } {
+            let row = if row == Pass::BlurRowA && self.n > 256 { Pass::BlurStripA } else { row };
             for (s, d) in [(src, T0), (T0, dst)] {
                 let p = Params { src: s, dst: d, r, ..self.base() };
                 self.op(row, p);
@@ -510,12 +747,12 @@ impl Job {
         let slope = glass && (g.specular > 0.0 || g.refraction > 0.0 || g.inner_shadow > 0.0);
         if slope {
             let bezel = (0.09 * nf * tune.lens_width.clamp(0.2, 3.0)).max(2.0);
-            self.blur_alpha(LAYER, AB1, bezel * 0.45);
-            self.op(Pass::Hill, Params { src: AB1, dst: NRM, fade: bezel, ..base });
+            let soft = self.blur_alpha(AB1, bezel * 0.45);
+            self.op(Pass::Hill, Params { src: soft, dst: NRM, fade: bezel, ..base });
         }
         if glass && g.bevel > 0.0 {
-            self.blur_alpha(LAYER, AB1, nf * (0.008 + 0.06 * g.bevel_width.clamp(0.0, 1.0)) / sharp);
-            self.op(Pass::BevelSlope, Params { src: AB1, dst: BEV, ..base });
+            let soft = self.blur_alpha(AB1, nf * (0.008 + 0.06 * g.bevel_width.clamp(0.0, 1.0)) / sharp);
+            self.op(Pass::BevelSlope, Params { src: soft, dst: BEV, ..base });
         }
         if glass && g.glow > 0.0 {
             self.blur(LAYER, B1, nf * 0.05);
@@ -525,13 +762,14 @@ impl Job {
             let sigma = nf * 0.03 * tune.shadow_soft;
             // (a shadow in the layer's own colours needs those too)
             let own = g.shadow == ShadowKind::Chromatic;
-            if own {
+            let src = if own {
                 self.blur(LAYER, B1, sigma);
+                B1
             } else {
-                self.blur_alpha(LAYER, AB1, sigma);
-            }
+                self.blur_alpha(AB1, sigma)
+            };
             let dy = (nf * 0.025 * tune.shadow_dist).round() as u32;
-            self.op(Pass::Shadow, Params { src: if own { B1 } else { AB1 }, dy, flag: own as u32, ..base });
+            self.op(Pass::Shadow, Params { src, dy, flag: own as u32, ..base });
         }
         if glass && g.blur > 0.0 {
             self.blur(acc, B1, nf * 0.045 * g.blur);
@@ -545,20 +783,18 @@ impl Job {
         }
         self.op(Pass::PutLayer, Params { src: layer, ..base });
         if glass && (g.bevel > 0.0 || g.inner_shadow > 0.0) {
-            if g.inner_shadow > 0.0 {
-                self.blur_alpha(LAYER, AB1, 0.04 * nf * tune.lens_width.clamp(0.2, 3.0));
-            }
+            let src3 = if g.inner_shadow > 0.0 { self.blur_alpha(AB1, 0.04 * nf * tune.lens_width.clamp(0.2, 3.0)) } else { AB1 };
             let flag = (g.bevel > 0.0) as u32 | (((g.inner_shadow > 0.0) as u32) << 1);
-            self.op(Pass::Bevel, Params { src2: BEV, src3: AB1, flag, ..base });
+            self.op(Pass::Bevel, Params { src2: BEV, src3, flag, ..base });
         }
         if glass && g.specular > 0.0 && slope {
-            self.blur_alpha(LAYER, AB1, 10.0 * unit.max(0.25));
-            self.blur_alpha(LAYER, AB2, ((1.6 + (0.55 - 1.6) * sharp01) * unit * tune.edge_width).max(0.6));
-            self.op(Pass::Specular, Params { src2: NRM, src3: AB1, src4: AB2, ..base });
+            let src3 = self.blur_alpha(AB1, 10.0 * unit.max(0.25));
+            let src4 = self.blur_alpha(AB2, ((1.6 + (0.55 - 1.6) * sharp01) * unit * tune.edge_width).max(0.6));
+            self.op(Pass::Specular, Params { src2: NRM, src3, src4, ..base });
         }
         if glass && g.fringe > 0.0 {
-            self.blur_alpha(LAYER, AB1, (1.1 * unit).max(0.6));
-            self.op(Pass::Fringe, Params { src: AB1, src2: NRM, flag: slope as u32, ..base });
+            let src = self.blur_alpha(AB1, (1.1 * unit).max(0.6));
+            self.op(Pass::Fringe, Params { src, src2: NRM, flag: slope as u32, ..base });
         }
     }
 }
@@ -569,8 +805,8 @@ fn depth(nodes: &[Node]) -> u32 {
 }
 
 /// `draw_node` of iconrender.rs, written into `job`; `level` is the plane drawn on (above ACC).
-fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: Appearance, level: u32, place: Place, masked: bool) {
-    let mut p = effective_props(node, app);
+fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, app: Appearance, level: u32, place: Place, masked: bool) {
+    let mut p = r.palette().props(node, app);
     if !p.visible {
         return;
     }
@@ -582,9 +818,9 @@ fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: A
     match &node.kind {
         Kind::Layer(layer) if crate::solid::Solid::is(&layer.svg) => {
             let Some((s, view)) = r.solid_of(layer, &p, app, job.n as usize, place) else { return };
-            let Some(plan) = crate::solid::plan(&s, &view, job.n as usize) else { return };
+            let Some(plan) = crate::solid::plan(&r.engine, &s, &view, job.n as usize) else { return };
             job.solid(ACC + level, plan, r.solid_shadow(&p), masked);
-            job.layer_rows = None;
+            (job.layer_rows, job.shape) = (None, None);
             let tune = r.tune;
             // (without the glass it is just put on)
             let p = if p.glass.enabled { p } else { Props { blend: Blend::Normal, ..p } };
@@ -593,11 +829,13 @@ fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: A
         Kind::Layer(layer) => {
             let k = p.scale * place.scale;
             let m = (nf * k).round().clamp(8.0, 2.0 * nf.max(512.0)) as u32;
-            let img = r.raster(layer, &p, doc, app, m);
+            let img = r.raster(layer, &p, app, m);
             let off = [p.offset[0] * nf * place.scale + place.off[0], p.offset[1] * nf * place.scale + place.off[1]];
             let at = [(nf / 2.0 + off[0] - m as f32 / 2.0).round() as i32, (nf / 2.0 + off[1] - m as f32 / 2.0).round() as i32];
             let cut = masked && job.mask_off.is_some();
             job.place(&img, at, LAYER, cut);
+            let pieces = std::iter::once(Piece::Picture(img.clone())).chain(job.mask.clone().filter(|_| cut).map(Piece::Mask)).collect();
+            job.shape_is(pieces, (at, m, job.n));
             // the rows the picture covers, for the gradient of the translucency
             let w = img.width() as usize;
             let raw = img.as_raw();
@@ -614,14 +852,14 @@ fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: A
             let combined = p.glass_mode == GlassMode::Combined && p.glass.enabled;
             if plain && !combined {
                 for c in &g.children {
-                    draw_node(r, job, c, doc, app, level, place, masked);
+                    draw_node(r, job, c, app, level, place, masked);
                 }
                 return;
             }
             let inner = ACC + level + 1;
             job.zero(inner);
             for c in &g.children {
-                draw_node(r, job, c, doc, app, level + 1, Place { scale: 1.0, off: [0.0, 0.0] }, false);
+                draw_node(r, job, c, app, level + 1, Place { scale: 1.0, off: [0.0, 0.0] }, false);
             }
             let s = p.scale * place.scale;
             let off = [p.offset[0] * nf * place.scale + place.off[0], p.offset[1] * nf * place.scale + place.off[1]];
@@ -631,7 +869,7 @@ fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: A
                 let tp = Params { src: inner, dst: LAYER, scale: s, off_x: off[0], off_y: off[1], ..job.base() };
                 job.op(Pass::Transform, tp);
             }
-            job.layer_rows = None;
+            (job.layer_rows, job.shape) = (None, None);
             let own = if combined { p } else { Props { glass: Glass { enabled: false, ..p.glass }, ..p } };
             let tune = r.tune;
             job.composite(ACC + level, &own, masked, false, &tune);
@@ -639,18 +877,12 @@ fn draw_node(r: &mut Renderer, job: &mut Job, node: &Node, doc: &IconDoc, app: A
     }
 }
 
-/// Whether pictures are drawn on the graphics card (there is one, and it is to be used).
-pub(super) fn there() -> bool {
-    gpu().is_some()
-}
-
 /// `Renderer::render` for the graphics card, written into `job` after the pictures that are there already (`run` draws
-/// them all); false when there is no card or the picture is too big for it, and the processor draws it.
-pub(super) fn write(r: &mut Renderer, job: &mut Job, doc: &IconDoc, app: Appearance, n: u32) -> bool {
-    let Some(g) = gpu() else { return false };
+/// them all); false when the picture is too big for the card, and the processor draws it.
+pub(super) fn write(r: &mut Renderer, g: &Gpu, job: &mut Job, doc: &IconDoc, app: Appearance, n: u32) -> bool {
     // (the tracer's kernels take the driver seconds the first time: compiled on the side, the processor draws until then)
     let solid = doc.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if crate::solid::Solid::is(&l.svg)));
-    if solid && !crate::solid::ready_on(&g.tracer) {
+    if solid && !r.engine.can_trace(g) {
         return false;
     }
     let room = n as u64 * n as u64 * (ACC + 1 + depth(&doc.nodes)) as u64;
@@ -658,7 +890,7 @@ pub(super) fn write(r: &mut Renderer, job: &mut Job, doc: &IconDoc, app: Appeara
         return false;
     }
     job.n = n;
-    job.mask_off = None;
+    (job.mask_off, job.mask, job.shape) = (None, None, None);
     job.layer_rows = Some([0.0, 1.0]);
     job.rooms.push(room);
     job.ops.push(Vec::new());
@@ -666,9 +898,12 @@ pub(super) fn write(r: &mut Renderer, job: &mut Job, doc: &IconDoc, app: Appeara
     let bg = r.plate_for(doc, app);
     if bg.shape != Shape::None {
         let mask = r.mask(bg.shape, n);
-        job.mask_off = Some(job.put(bytemuck::cast_slice(&mask[..]), mask.clone()));
+        job.mask_off = Some(job.put(Piece::Mask(mask.clone())));
+        job.mask = Some(mask);
     }
+    let behind = r.target.as_ref().and_then(|t| t.behind.as_ref()).filter(|_| !r.bare).map(|_| ());
     match r.backdrop.clone() {
+        _ if behind.is_some() => job.place_behind(),
         Some(bd) if !r.bare => {
             let img = if bd.width() == n { bd.clone() } else { r.backdrop_at(bd.clone(), n) };
             job.place(&img, [0, 0], ACC, false);
@@ -695,48 +930,95 @@ pub(super) fn write(r: &mut Renderer, job: &mut Job, doc: &IconDoc, app: Appeara
                 let y1 = (y0..n as usize).rev().find(|&y| filled(y)).unwrap_or(y0) + 1;
                 job.layer_rows = Some([y0 as f32, y1 as f32]);
             }
+            job.shape_is(vec![Piece::Mask(mask)], ("plate", n));
         }
         let plate_glass = if r.flat { primitive_glass(bg.glass) } else { r.tune.apply(bg.glass) };
         let tune = r.tune.for_plate();
         job.composite(ACC, &Props { glass: plate_glass, ..Props::default() }, false, false, &tune);
     }
     for node in &doc.nodes {
-        draw_node(r, job, node, doc, app, 0, Place { scale: fit, off: [0.0, 0.0] }, true);
+        draw_node(r, job, node, app, 0, Place { scale: fit, off: [0.0, 0.0] }, true);
     }
     let mut pp = Params { src: ACC, data_off: job.out_len, ..job.base() };
     if let Some((shape, amount, (lx, ly))) = r.edge(doc, app).filter(|_| n >= 8) {
         let blurs = r.mask_blurs(shape, n);
-        let mut put = |v: &[f32]| job.put(bytemuck::cast_slice(v), blurs.clone());
         (pp.flag, pp.rim, pp.lx, pp.ly) = (1, amount, lx, ly);
-        (pp.src2, pp.src3) = (put(&blurs.0), put(&blurs.1));
+        (pp.src2, pp.src3) = (job.put(Piece::Edge(blurs.clone(), false)), job.put(Piece::Edge(blurs, true)));
     }
+    // (a texture takes rows of a length of its own)
+    let row = if r.target.is_some() { row_of(n) } else { n };
+    pp.m = row;
     job.op(Pass::Pack, pp);
     job.outs.push((job.out_len, n));
-    job.out_len += n * n;
+    job.out_len += row * n;
     true
 }
 
-/// How many jobs are on the card at a time, and the threads that have one there or wait for their turn.
+/// How many jobs are on the card at a time.
 const TURN_COUNT: usize = 2;
-static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Whether a thread of a theme build that came with a job now would be sent away (see `run`).
-pub(super) fn busy() -> bool {
-    WAITING.load(std::sync::atomic::Ordering::SeqCst) > TURN_COUNT
-}
 
 /// The pictures written down in `job`, drawn by the card in one go (a trip to it and back takes as long as a small picture's
 /// passes, so many pictures at once are much quicker than one by one). None when the card can not, or when `share` and it
 /// has enough to do: the processor draws them.
-pub(super) fn run(job: Job, share: bool) -> Option<Vec<RgbaImage>> {
+pub(super) fn run(engine: &Engine, g: &Gpu, mut job: Job, share: bool, target: Option<&crate::live::Target>) -> Option<Vec<RgbaImage>> {
     use std::sync::atomic::Ordering::SeqCst;
-    // (nothing to draw: the card is not even opened, for a renderer that is kept on the processor)
-    if job.outs.is_empty() {
-        return Some(Vec::new());
+    let mut laid = (!job.alone).then(|| lay_out(&job));
+    let (planes, alphas, params) = match &laid {
+        Some(l) => (l.planes, l.alphas, l.params.len() as u64),
+        // (one picture, whose passes may yet become fewer)
+        None => (job.rooms[0], job.n as u64 * job.n as u64 * (ALPHAS + Alphas::room(job.n, job.wanted.len())), (job.ops[0].len() + AT_ONCE) as u64 * STEP),
+    };
+    let most = |of: fn(&crate::solid::Plan) -> Option<crate::solid::Points>| job.solids.iter().filter_map(of).map(|p| p.cols as u64 * p.rows as u64).max().unwrap_or(0);
+    let need = Need { planes, alphas, data: job.words as u64 * 4, params, peaks: job.peaks.max(4) as u64, out: job.out_len as u64, shot: most(|p| Some(p.object)), shade: most(|p| p.shadow.map(|s| s.0)) };
+    if need.planes * 16 > g.max_buffer || need.alphas * 4 > g.max_buffer || need.data > g.max_buffer || need.out * 4 > g.max_buffer {
+        return None;
     }
-    let g = gpu()?;
-    let mut data = job.data;
-    data.resize(data.len().next_multiple_of(4), 0);
+    let ahead = g.waiting.fetch_add(1, SeqCst);
+    if share && ahead > TURN_COUNT {
+        g.waiting.fetch_sub(1, SeqCst);
+        return None;
+    }
+    let free = g.turns.iter().find_map(|t| match t.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    });
+    let mut kept = free.unwrap_or_else(|| g.turns[ahead % TURN_COUNT].lock().unwrap_or_else(|e| e.into_inner()));
+    if !kept.as_ref().is_some_and(|c| c.fits(&need)) {
+        let since = std::time::Instant::now();
+        let old = kept.take().map(|c| c.size);
+        *kept = Some(Ctx::new(g, &need, old));
+        prof(1, since);
+    }
+    // (a picture alone: what is the same as in the last one is not drawn again)
+    let (mut marks, mut held) = (Vec::new(), Held::default());
+    if let Some(ctx) = kept.as_mut().filter(|_| job.alone) {
+        let slots = Alphas::room(job.n, (ctx.size.alphas / (job.n as u64 * job.n as u64) - ALPHAS) as usize);
+        let named = ctx.alphas.settle(&mut job, slots as usize);
+        marks = signatures(&job.ops[0], &named, &job.pieces, &job.solids);
+        held = Arc::new(job.pieces.iter().map(|p| p.1.clone().held()).chain(job.solids.iter().map(|s| s.flat.clone() as Arc<dyn std::any::Any + Send + Sync>)).collect());
+    }
+    let laid = laid.take().unwrap_or_else(|| lay_out(&job));
+    let drawn = kept.as_mut().and_then(|ctx| draw(engine, g, ctx, &need, &laid, &job, marks, held, target));
+    if let Some(ctx) = kept.as_mut().filter(|_| drawn.is_none()) {
+        // (nobody knows what is there now)
+        (ctx.alphas, ctx.there, ctx.snap) = (Alphas::default(), Vec::new(), None);
+    }
+    drop(kept);
+    g.waiting.fetch_sub(1, SeqCst);
+    drawn
+}
+
+/// Passes in the order the card does them (which, the first of its parameters, how many pictures at once, the side of the
+/// largest), and the room they need.
+struct LaidOut {
+    steps: Vec<(Pass, u32, u32, u32)>,
+    params: Vec<u8>,
+    planes: u64,
+    alphas: u64,
+}
+
+fn lay_out(job: &Job) -> LaidOut {
     // the pictures side by side, as many as the room for their planes allows, then the next ones in the same room. The same
     // pass of all that have come to it is one dispatch (the sizes and the looks of an icon go through nearly the same passes):
     // a small picture's pass is over long before the card has turned to the next
@@ -781,44 +1063,18 @@ pub(super) fn run(job: Job, share: bool) -> Option<Vec<RgbaImage>> {
     }
     // (every dispatch sees `AT_ONCE` of them)
     params.resize(params.len() + AT_ONCE, Params::default());
-    let params: &[u8] = bytemuck::cast_slice(&params);
-    let most = |of: fn(&crate::solid::Plan) -> Option<crate::solid::Points>| job.solids.iter().filter_map(of).map(|p| p.cols as u64 * p.rows as u64).max().unwrap_or(0);
-    let need = Need { planes, alphas, data: data.len() as u64, params: params.len() as u64, peaks: job.peaks.max(4) as u64, out: job.out_len as u64, shot: most(|p| Some(p.object)), shade: most(|p| p.shadow.map(|s| s.0)) };
-    if need.planes * 16 > g.max_buffer || need.data > g.max_buffer || need.out * 4 > g.max_buffer {
-        return None;
-    }
-    // two jobs on the card at a time, one being drawn and the next one already sent, so that it does not stand idle while a
-    // result is read back; more waiting on it at once spin in the driver and slow everything down. Of the threads of a theme
-    // build one more waits for its turn, and the others go on on the processor
-    static TURNS: [std::sync::Mutex<Option<Ctx>>; TURN_COUNT] = [const { std::sync::Mutex::new(None) }; TURN_COUNT];
-    let ahead = WAITING.fetch_add(1, SeqCst);
-    if share && ahead > TURN_COUNT {
-        WAITING.fetch_sub(1, SeqCst);
-        return None;
-    }
-    let free = TURNS.iter().find_map(|t| match t.try_lock() {
-        Ok(turn) => Some(turn),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    });
-    let mut kept = free.unwrap_or_else(|| TURNS[ahead % TURN_COUNT].lock().unwrap_or_else(|e| e.into_inner()));
-    // (a big picture alone, as the editor draws them: what is the same as in the last one is not drawn again)
-    let marks = if job.ops.len() == 1 && job.outs[0].1 >= 256 { signatures(&job.ops[0], &job.sent, &job.solids) } else { Vec::new() };
-    let held = if marks.is_empty() { Held::default() } else { Arc::new(job.sent.into_values().map(|s| s.1).chain(job.solids.iter().map(|s| s.flat.clone() as Arc<dyn std::any::Any + Send + Sync>)).collect()) };
-    let drawn = draw(g, &mut kept, &need, &steps, params, &data, &job.outs, &job.solids, marks, held);
-    drop(kept);
-    WAITING.fetch_sub(1, SeqCst);
-    drawn
+    LaidOut { steps, params: bytemuck::cast_slice(&params).to_vec(), planes, alphas }
 }
 
 /// A mark for each pass of a picture, the same only when the pass does the same: its parameters, and the addresses of the
-/// rasters, masks and triangles it reads (which must be held as long as the marks are).
-fn signatures(ops: &[(Pass, Params)], sent: &HashMap<usize, (u32, Arc<dyn std::any::Any + Send + Sync>)>, solids: &[crate::solid::Plan]) -> Vec<u64> {
-    let address: HashMap<u32, usize> = sent.iter().map(|(at, (off, _))| (*off, *at)).collect();
+/// rasters, masks and triangles it reads, and the kept alphas (`named`) (which must be held as long as the marks are).
+fn signatures(ops: &[(Pass, Params)], named: &[u64], pieces: &[(u32, Piece)], solids: &[crate::solid::Plan]) -> Vec<u64> {
+    let address: HashMap<u32, usize> = pieces.iter().map(|(off, p)| (*off, p.address())).collect();
     ops.iter()
-        .map(|(pass, p)| {
+        .zip(named)
+        .map(|((pass, p), named)| {
             hash_of(&[&|h| {
-                (*pass as u32).hash(h);
+                (*pass as u32, *named).hash(h);
                 bytemuck::bytes_of(p).hash(h);
                 if p.has_mask != 0 {
                     address.get(&p.mask_off).hash(h);
@@ -843,29 +1099,16 @@ fn layer_of(params: &[u8], at: u32) -> bool {
     bytemuck::pod_read_unaligned::<Params>(&params[at as usize * STEP as usize..][..STEP as usize]).dst == LAYER
 }
 
-/// The trees and triangles of the objects drawn last, on the card.
-fn on_card(g: &biformis::Gpu, flat: &Arc<crate::solid::Flat>) -> Arc<[wgpu::Buffer; 3]> {
-    type Kept = (Arc<crate::solid::Flat>, Arc<[wgpu::Buffer; 3]>);
-    static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
-    let mut kept = KEPT.lock().unwrap();
-    if let Some((_, b)) = kept.iter().find(|k| Arc::ptr_eq(&k.0, flat)) {
-        return b.clone();
-    }
-    let b = Arc::new([g.upload(biformis::bytes(&flat.nodes)), g.upload(biformis::bytes(&flat.tris)), g.upload(biformis::bytes(&flat.shades))]);
-    if kept.len() >= 12 {
-        kept.remove(0);
-    }
-    kept.push((flat.clone(), b.clone()));
-    b
-}
-
 /// The tracer's kernel for object `s` (or its shadow) as a step of `pass`; `p`: the parameters of the pass that puts what it
 /// leaves on a plane.
 fn trace(g: &Gpu, ctx: &Ctx, pass: &mut wgpu::ComputePass<'_>, s: &crate::solid::Plan, p: &Params, shadow: bool) -> Result<(), String> {
     use crate::solid::kernels::{light, pixel};
     let biformis::Device::Gpu(t) = &g.tracer else { return Err("no card".into()) };
-    let flat = on_card(t, &s.flat);
-    let [nodes, tris, shades] = &*flat;
+    let flat = &s.flat;
+    let (_, held) = g.solids.get_or(Arc::as_ptr(flat) as usize, || {
+        (flat.clone(), Arc::new([t.upload(biformis::bytes(&flat.nodes)), t.upload(biformis::bytes(&flat.tris)), t.upload(biformis::bytes(&flat.shades))]))
+    });
+    let [nodes, tris, shades] = &*held;
     let at = |plane: u32| p.base + plane * p.n * p.n;
     let mut setup = s.setup;
     (setup.x0, setup.y0, setup.cols, setup.step) = (p.at_x as u32, p.at_y as u32, p.m, p.r);
@@ -881,20 +1124,53 @@ fn trace(g: &Gpu, ctx: &Ctx, pass: &mut wgpu::ComputePass<'_>, s: &crate::solid:
     t.dispatch(pass, &pixel::KERNEL, count, &[nodes, tris, shades, &objects, &ctx.planes, &lamps, &setup], &ctx.shot, &Default::default())
 }
 
-fn draw(g: &Gpu, kept: &mut Option<Ctx>, need: &Need, steps: &[(Pass, u32, u32, u32)], params: &[u8], data: &[u8], outs: &[(u32, u32)], solids: &[crate::solid::Plan], marks: Vec<u64>, held: Held) -> Option<Vec<RgbaImage>> {
-    if !kept.as_ref().is_some_and(|c| c.fits(need)) {
-        let since = std::time::Instant::now();
-        let old = kept.take().map(|c| c.size);
-        *kept = Some(Ctx::new(g, need, old));
-        prof(1, since);
+/// Sends what `job` reads to the card, but for what is there from the last picture.
+fn send(g: &Gpu, ctx: &mut Ctx, job: &Job) {
+    let there: std::collections::HashSet<(u32, usize)> = ctx.there.iter().map(|(off, p)| (*off, p.address())).collect();
+    let new: Vec<&(u32, Piece)> = job.pieces.iter().filter(|(off, p)| !there.contains(&(*off, p.address()))).collect();
+    let end = |(off, p): &(u32, Piece)| *off as u64 * 4 + p.bytes().len() as u64;
+    // (those side by side in one go)
+    for run in new.chunk_by(|a, b| end(a) == b.0 as u64 * 4) {
+        let from = run[0].0 as u64 * 4;
+        let Some(size) = wgpu::BufferSize::new(end(run[run.len() - 1]) - from) else { continue };
+        if let Some(mut room) = g.queue.write_buffer_with(&ctx.data, from, size) {
+            for (off, p) in run {
+                let at = (*off as u64 * 4 - from) as usize;
+                room[at..at + p.bytes().len()].copy_from_slice(p.bytes());
+            }
+        }
     }
-    let ctx = kept.as_mut()?;
+    ctx.there = if job.alone { job.pieces.clone() } else { Vec::new() };
+}
+
+fn draw(engine: &Engine, g: &Gpu, ctx: &mut Ctx, need: &Need, laid: &LaidOut, job: &Job, marks: Vec<u64>, held: Held, target: Option<&crate::live::Target>) -> Option<Vec<RgbaImage>> {
+    let LaidOut { steps, params, .. } = laid;
+    let (outs, solids) = (&job.outs, &job.solids);
     let since = std::time::Instant::now();
     g.queue.write_buffer(&ctx.params, 0, params);
-    if !data.is_empty() {
-        g.queue.write_buffer(&ctx.data, 0, data);
-    }
+    send(g, ctx, job);
     let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("icon") });
+    if let (Some(crate::live::Target { behind: Some((scene, at)), .. }), Some(off)) = (target, job.behind_at) {
+        // the part of it that is under the picture; the room is empty where there is none
+        let n = outs[0].1 as i64;
+        let cut = |at: i32, whole: u32| {
+            let (from, to) = ((at as i64).max(0), (at as i64 + n).min(whole as i64));
+            (to > from).then(|| (from as u32, (from - at as i64) as u64, (to - from) as u32))
+        };
+        let (row, all) = (row_of(outs[0].1), outs[0].1);
+        let part = cut(at[0], scene.width()).zip(cut(at[1], scene.height()));
+        if !part.is_some_and(|(x, y)| x.2 == all && y.2 == all) {
+            // (what the last picture had there)
+            enc.clear_buffer(&ctx.data, off as u64 * 4, Some(row as u64 * all as u64 * 4));
+        }
+        if let Some(((x, dx, w), (y, dy, h))) = part {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: scene, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &ctx.data, layout: wgpu::TexelCopyBufferLayout { offset: (off as u64 + dy * row as u64 + dx) * 4, bytes_per_row: Some(row * 4), rows_per_image: None } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+    }
     enc.clear_buffer(&ctx.peaks, 0, None);
     // where the picture parts from the last one, and the last layer that begins before that: what is there then is kept, for
     // the next picture (a layer begins by being put on its plane: until then all there is lies on ACC and up, and an
@@ -907,6 +1183,7 @@ fn draw(g: &Gpu, kept: &mut Option<Ctx>, need: &Need, steps: &[(Pass, u32, u32, 
     let parts = [(NRM as u64 * plane, 0, plane * 2), (T1 as u64 * plane, plane * 2, 16), (ACC as u64 * plane, plane * 2 + 16, top.saturating_sub(ACC as u64 * plane))];
     let size: u64 = parts.iter().map(|p| p.2).sum();
     let from = ctx.snap.as_ref().filter(|s| !marks.is_empty() && s.plane == plane && s.planes.size() == size && same(&s.before) == s.before.len()).map_or(0, |s| s.before.len());
+    ctx.alphas.skipped(from);
     let parted = same(&ctx.last);
     let keep_at = (from + 1..parted.min(steps.len().saturating_sub(1)) + 1).rev().find(|&k| matches!(steps[k].0, Pass::Object) || (steps[k].0 == Pass::Place && layer_of(params, steps[k].1)));
     if let Some(s) = ctx.snap.as_ref().filter(|_| from > 0) {
@@ -933,7 +1210,7 @@ fn draw(g: &Gpu, kept: &mut Option<Ctx>, need: &Need, steps: &[(Pass, u32, u32, 
             if matches!(which, Pass::Object | Pass::Cast) {
                 let p: Params = bytemuck::pod_read_unaligned(&params[first as usize * STEP as usize..][..STEP as usize]);
                 if let Err(e) = trace(g, ctx, &mut pass, &solids[p.flag as usize], &p, which == Pass::Cast) {
-                    eprintln!("[icons] a 3D object could not be traced on the card: {e}");
+                    engine.note(&format!("a 3D object could not be traced on the card: {e}"));
                     return None;
                 }
             }
@@ -941,6 +1218,7 @@ fn draw(g: &Gpu, kept: &mut Option<Ctx>, need: &Need, steps: &[(Pass, u32, u32, 
             pass.set_bind_group(0, &ctx.bind, &[first * STEP as u32]);
             match which {
                 Pass::Blur | Pass::BlurA => pass.dispatch_workgroups(n.div_ceil(64), n, count),
+                Pass::BlurStripA => pass.dispatch_workgroups(n.div_ceil((2048 / n).clamp(1, 16)), 1, count),
                 Pass::BlurRow | Pass::BlurRowA => pass.dispatch_workgroups(n, 1, count),
                 Pass::HueRows => pass.dispatch_workgroups(n.div_ceil(64), 1, count),
                 Pass::Hue => pass.dispatch_workgroups(1, 1, count),
@@ -954,6 +1232,18 @@ fn draw(g: &Gpu, kept: &mut Option<Ctx>, need: &Need, steps: &[(Pass, u32, u32, 
     if !marks.is_empty() {
         ctx.held = held;
         ctx.last = marks;
+    }
+    if let Some(t) = target {
+        // (it stays on the card, and nobody waits for it)
+        let (at, n) = outs[0];
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &ctx.out, layout: wgpu::TexelCopyBufferLayout { offset: at as u64 * 4, bytes_per_row: Some(row_of(n) * 4), rows_per_image: None } },
+            t.texture.as_image_copy(),
+            t.texture.size(),
+        );
+        g.queue.submit([enc.finish()]);
+        prof(2, since);
+        return Some(vec![RgbaImage::new(0, 0)]);
     }
     let bytes = need.out * 4;
     enc.copy_buffer_to_buffer(&ctx.out, 0, &ctx.read, 0, bytes);

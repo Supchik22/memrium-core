@@ -9,8 +9,9 @@
 //! fill (the middle of a gradient's colours when it is one), each group as one piece of glass, the plate as a gradient made
 //! of the automatic-gradient colour, and the settings of the dark and tinted looks.
 
+use crate::error::{damaged, Error};
 use crate::icondoc::{Appearance, Background, Blend, FillKind, Glass, GlassMode, Group, IconDoc, Kind, Layer, Node, Props, ShadowKind, Shape, Variants};
-use crate::iconrender::{effective_props, set_background, set_node_props};
+use crate::iconrender::Palette;
 use serde_json::Value;
 use std::path::Path;
 
@@ -281,15 +282,15 @@ fn base64(bytes: &[u8]) -> String {
 
 /// The SVG a layer is made of: the file itself, or, for a PNG or JPEG, a picture in an SVG on the 1024 point canvas, where
 /// one pixel is one point (the layer's own scale then makes it fit).
-fn layer_svg(path: &Path) -> Result<String, String> {
+fn layer_svg(path: &Path) -> Result<String, Error> {
     let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
     let ext = path.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
     if ext == "svg" {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {name}: {e}"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("cannot read {name}"), e))?;
         return Ok(on_canvas(&text, 1.0));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {name}: {e}"))?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("{name} is not a picture: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("cannot read {name}"), e))?;
+    let img = image::load_from_memory(&bytes).map_err(|e| damaged(format!("{name} is not a picture: {e}")))?;
     let (w, h) = (img.width() as f32, img.height() as f32);
     let mime = if ext == "png" { "png" } else { "jpeg" };
     Ok(format!(
@@ -322,7 +323,7 @@ fn on_canvas(svg: &str, scale: f32) -> String {
         Some(tag[from..from + tag[from..].find('"')?].to_string())
     };
     let num = |s: String| s.trim_end_matches("px").trim().parse::<f32>().ok();
-    let view: Option<Vec<f32>> = attr("viewBox").map(|v| v.split(|c: char| c == ' ' || c == ',').filter_map(|t| t.parse().ok()).collect());
+    let view: Option<Vec<f32>> = attr("viewBox").map(|v| v.split([' ', ',']).filter_map(|t| t.parse().ok()).collect());
     let (w, h) = match (attr("width").and_then(num), attr("height").and_then(num), view.as_deref()) {
         (Some(w), Some(h), _) => (w, h),
         (_, _, Some([_, _, w, h])) => (*w, *h),
@@ -388,10 +389,11 @@ fn placement(node: &Value, p: &mut Props) {
 
 // ----------------------------------------------------------------------------------------------- the document
 
-/// The document made of the `.icon` folder `dir`.
-pub fn import(dir: &Path) -> Result<IconDoc, String> {
-    let text = std::fs::read_to_string(dir.join("icon.json")).map_err(|e| format!("no icon.json in {}: {e}", dir.display()))?;
-    let json: Value = serde_json::from_str(&text).map_err(|e| format!("icon.json is not valid: {e}"))?;
+/// The document made of the `.icon` folder `dir`. `by`: what the clear and tinted looks are made of now; what the file says of
+/// them is kept as the difference from that.
+pub fn import(dir: &Path, by: &Palette) -> Result<IconDoc, Error> {
+    let text = std::fs::read_to_string(dir.join("icon.json")).map_err(|e| Error::Io(format!("no icon.json in {}", dir.display()), e))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| damaged(format!("icon.json is not valid: {e}")))?;
     let name = dir.file_stem().map_or("icon".to_string(), |s| s.to_string_lossy().to_string());
     let mut doc = IconDoc::new(&name);
     doc.margin = 0.04;
@@ -425,32 +427,31 @@ pub fn import(dir: &Path) -> Result<IconDoc, String> {
         };
         doc.background = Variants::new(base);
         // the dark look keeps the base every dark icon has; set again so that it stays what the system makes of it
-        set_background(&mut doc, Appearance::Default, base);
+        by.set_background(&mut doc, Appearance::Default, base);
     }
 
-    let groups = json.get("groups").and_then(Value::as_array).ok_or("icon.json has no groups")?;
+    let groups = json.get("groups").and_then(Value::as_array).ok_or_else(|| Error::Damaged("icon.json has no groups".into()))?;
     let mut nodes: Vec<Node> = Vec::new();
     // the file lists the front first; a document lists the back first
     for (gi, g) in groups.iter().enumerate().rev() {
         let layers = g.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut kids: Vec<Node> = Vec::new();
         for l in layers.iter().rev() {
-            let file = l.get("image-name").and_then(Value::as_str).ok_or("a layer has no image-name")?;
+            let file = l.get("image-name").and_then(Value::as_str).ok_or_else(|| Error::Damaged("a layer has no image-name".into()))?;
             let mut svg = layer_svg(&dir.join("Assets").join(file))?;
             // a vector layer made bigger is drawn bigger, so that it stays sharp
             let magnify = l.get("position").and_then(|p| p.get("scale")).and_then(Value::as_f64).map_or(1.0, |v| v as f32);
             let baked = file.ends_with(".svg") && magnify > 1.01;
             if baked {
-                svg = on_canvas(&std::fs::read_to_string(dir.join("Assets").join(file)).map_err(|e| e.to_string())?, magnify);
+                svg = on_canvas(&std::fs::read_to_string(dir.join("Assets").join(file))?, magnify);
             }
             let lname = l.get("name").and_then(Value::as_str).unwrap_or(file).to_string();
             let mut props = Props::default();
-            match default_of(l, "fill", "fill-specializations") {
-                Some(v) => match gradient_of(v) {
+            if let Some(v) = default_of(l, "fill", "fill-specializations") {
+                match gradient_of(v) {
                     Some(g) => svg = paint_with_gradient(&svg, &g),
                     None => props.fill = fill_colour(v),
-                },
-                None => {}
+                }
             }
             placement(l, &mut props);
             if baked {
@@ -471,8 +472,8 @@ pub fn import(dir: &Path) -> Result<IconDoc, String> {
             let mut node = Node { id, name: lname, kind: Kind::Layer(Layer { svg, props: Variants::new(props) }) };
             for look in [Appearance::Dark, Appearance::TintedLight, Appearance::ClearLight] {
                 if has_special(l, look, &["fill-specializations", "opacity-specializations", "blend-mode-specializations", "hidden-specializations"]) {
-                    let p = tweak(effective_props(&node, look), l, look, false);
-                    set_node_props(&mut node, look, p);
+                    let p = tweak(by.props(&node, look), l, look, false);
+                    by.set_props(&mut node, look, p);
                 }
             }
             kids.push(node);
@@ -492,8 +493,8 @@ pub fn import(dir: &Path) -> Result<IconDoc, String> {
         let mut node = Node { id, name: gname, kind: Kind::Group(Group { children: kids, props: Variants::new(props) }) };
         for look in [Appearance::Dark, Appearance::TintedLight, Appearance::ClearLight] {
             if has_special(g, look, &["translucency-specializations", "shadow-specializations", "opacity-specializations", "specular-specializations"]) {
-                let p = tweak(effective_props(&node, look), g, look, true);
-                set_node_props(&mut node, look, p);
+                let p = tweak(by.props(&node, look), g, look, true);
+                by.set_props(&mut node, look, p);
             }
         }
         nodes.push(node);
@@ -526,7 +527,7 @@ mod tests {
         assert!(out.contains("fill:url(#mem-gradient)") && out.contains("fill=\"none\""), "{out}");
         // red at the bottom and blue at the top
         let doc = crate::iconrender::import_svg("t", &out).unwrap();
-        let img = { let mut r = crate::iconrender::Renderer::new(); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 100);
+        let img = { let mut r = crate::iconrender::Renderer::new(&crate::Engine::on_processor()); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 100);
         let (top, bottom) = (img.get_pixel(50, 8), img.get_pixel(50, 92));
         assert!(top[2] > 200 && top[0] < 60, "blue at the top: {top:?}");
         assert!(bottom[0] > 200 && bottom[2] < 60, "red at the bottom: {bottom:?}");
@@ -537,7 +538,7 @@ mod tests {
         let svg = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ff0000"/></svg>"##;
         let out = on_canvas(svg, 1.0);
         let doc = crate::iconrender::import_svg("t", &out).unwrap();
-        let img = { let mut r = crate::iconrender::Renderer::new(); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 1024);
+        let img = { let mut r = crate::iconrender::Renderer::new(&crate::Engine::on_processor()); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 1024);
         assert_eq!(img.get_pixel(512, 512)[3], 255, "the middle is drawn");
         assert_eq!(img.get_pixel(100, 100)[3], 0, "and the rest of the canvas is empty: it is 100 points, not 1024");
         let big = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"/>"##;
@@ -568,12 +569,12 @@ mod tests {
         if !is_icon_dir(&dir) {
             return;
         }
-        let doc = import(&dir).unwrap();
+        let doc = import(&dir, &Palette::default()).unwrap();
         assert_eq!(doc.name, "Clock");
         assert_eq!(doc.nodes.len(), 4, "four groups");
         assert_eq!(doc.nodes[0].children().len(), 2, "the face and its bevel are at the back");
         assert_eq!(doc.nodes.last().unwrap().children().len(), 3, "the pin, the second hand and the index are in front");
-        let img = { let mut r = crate::iconrender::Renderer::new(); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 256);
+        let img = { let mut r = crate::iconrender::Renderer::new(&crate::Engine::on_processor()); r.tune.plate = Shape::None; r }.render(&doc, Appearance::Default, 256);
         assert!(img.get_pixel(128, 128)[3] > 0);
     }
 }

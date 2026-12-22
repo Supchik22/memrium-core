@@ -2,23 +2,33 @@
 //! drawn on the graphics card or the processor, and written, with no window and nothing of a desktop.
 //!
 //! ```no_run
-//! use sommerso_engine::{icondoc::{self, Appearance}, iconrender::Renderer};
+//! use sommerso_engine::{icondoc::{self, Appearance}, iconrender::Renderer, Engine};
+//! let engine = Engine::default();
 //! let doc = icondoc::load(std::path::Path::new("icon.sommerso"))?;
-//! let picture = Renderer::new().render(&doc, Appearance::Dark, 512);
-//! # Ok::<(), String>(())
+//! let picture = Renderer::new(&engine).render(&doc, Appearance::Dark, 512);
+//! # Ok::<(), sommerso_engine::Error>(())
 //! ```
 
 pub mod appleicon;
 pub mod colour;
+pub mod engine;
+mod error;
 pub mod icondoc;
 pub mod iconrender;
 pub mod solid;
+pub mod live;
 pub mod sommerso;
 pub mod svgedit;
 
+pub use engine::{Card, Engine, Settings, Stop};
+pub use error::Error;
+
 /// What the pictures are drawn by, for a program that keeps pictures and wants to know when they are out of date.
-pub const SOURCES: [&str; 9] = [
+pub const SOURCES: [&str; 12] = [
     include_str!("iconrender.rs"),
+    include_str!("engine.rs"),
+    include_str!("iconrender/looks.rs"),
+    include_str!("iconrender/tune.rs"),
     include_str!("iconrender/gpu.rs"),
     include_str!("iconrender/glass.wgsl"),
     include_str!("icondoc.rs"),

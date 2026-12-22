@@ -12,13 +12,18 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ElementEdit {
+    /// the shape's number (`Element::index`)
     pub index: usize,
+    /// do not draw it
     pub hidden: bool,
+    /// its new fill
     pub fill: Option<[f32; 3]>,
+    /// its new stroke
     pub stroke: Option<[f32; 3]>,
 }
 
 impl ElementEdit {
+    /// Whether it changes nothing.
     pub fn is_empty(&self) -> bool {
         !self.hidden && self.fill.is_none() && self.stroke.is_none()
     }
@@ -27,21 +32,28 @@ impl ElementEdit {
 /// A shape of the drawing, as shown in the list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
+    /// its number, counted through the whole drawing
     pub index: usize,
+    /// the name of its tag
     pub tag: String,
+    /// its id, empty when it has none
     pub id: String,
     /// the colour it is filled with, if any (a gradient shows its first colour)
     pub fill: Option<[f32; 3]>,
+    /// the colour of its stroke, when it has one
     pub stroke: Option<[f32; 3]>,
 }
 
 /// How the shapes of a drawing are grouped: a shape (its number among `SvgDoc::elements`) or a group of them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outline {
+    /// a shape, by its number
     Shape(usize),
+    #[allow(missing_docs)]
     Group { name: String, children: Vec<Outline> },
 }
 
+/// An SVG drawing whose shapes can be listed, hidden and coloured.
 pub struct SvgDoc {
     text: String,
 }
@@ -134,6 +146,7 @@ fn hex(c: [f32; 3]) -> String {
 }
 
 impl SvgDoc {
+    /// Reads a file; None: it is not an SVG.
     pub fn open(path: &Path) -> Option<SvgDoc> {
         if path.extension().and_then(|e| e.to_str()) != Some("svg") {
             return None;
@@ -143,6 +156,7 @@ impl SvgDoc {
         Some(SvgDoc { text })
     }
 
+    /// Reads a text; None: it is not an SVG.
     pub fn from_text(text: &str) -> Option<SvgDoc> {
         Document::parse(text).ok()?;
         Some(SvgDoc { text: text.to_string() })

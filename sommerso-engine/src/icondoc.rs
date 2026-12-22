@@ -12,11 +12,13 @@
 //!
 //! Numbers are little-endian, strings are a `u32` length and UTF-8 bytes, a list is a `u32` count and its items.
 
+use crate::error::{damaged, Error};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression, Crc};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
 
+/// The first bytes of a `.memicon` file as it is written now.
 pub const MAGIC: &[u8; 8] = b"MEMICON8";
 const MAGIC_V7: &[u8; 8] = b"MEMICON7";
 const MAGIC_V6: &[u8; 8] = b"MEMICON6";
@@ -31,11 +33,16 @@ macro_rules! coded_enum {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "kebab-case")]
+        #[allow(missing_docs)]
         pub enum $name { $($var),+ }
         impl $name {
+            /// All of them, in the order they are offered.
             pub const ALL: &'static [$name] = &[$($name::$var),+];
+            /// The number a file keeps it as.
             pub fn code(self) -> u8 { match self { $($name::$var => $code),+ } }
+            /// The other way; None: a number this version does not know.
             pub fn from_code(c: u8) -> Option<$name> { match c { $($code => Some($name::$var),)+ _ => None } }
+            /// The name shown to the user.
             pub fn label(self) -> &'static str { match self { $($name::$var => $label),+ } }
         }
     };
@@ -77,6 +84,7 @@ coded_enum!(
     }
 );
 
+#[allow(clippy::derivable_impls)] // (made by a macro that knows no default)
 impl Default for IconContext {
     fn default() -> IconContext {
         IconContext::App
@@ -146,17 +154,25 @@ pub enum Drop {
 /// that the system makes of every icon, each for a light and for a dark theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
+    /// the light one, which its author draws
     Default,
+    /// on a black plate
     Dark,
+    /// clear glass over a light picture
     ClearLight,
+    /// ... over a dark one
     ClearDark,
+    /// all in one colour, light
     TintedLight,
+    /// ... and dark
     TintedDark,
 }
 
 impl Appearance {
+    /// All the looks, the default one first.
     pub const ALL: [Appearance; 6] = [Appearance::Default, Appearance::Dark, Appearance::ClearLight, Appearance::ClearDark, Appearance::TintedLight, Appearance::TintedDark];
 
+    /// The name shown to the user.
     pub fn label(self) -> &'static str {
         match self {
             Appearance::Default => "Default",
@@ -193,10 +209,12 @@ impl Appearance {
         }
     }
 
+    /// Whether it is one of the two on clear glass.
     pub fn is_clear(self) -> bool {
         matches!(self, Appearance::ClearLight | Appearance::ClearDark)
     }
 
+    /// Whether it is one of the two in one colour.
     pub fn is_tinted(self) -> bool {
         matches!(self, Appearance::TintedLight | Appearance::TintedDark)
     }
@@ -211,6 +229,7 @@ impl Appearance {
         (if self.is_clear() { 1 } else if self.is_tinted() { 2 } else { 0 }, self.is_dark())
     }
 
+    /// The look of a style (0 default, 1 clear, 2 tinted), light or dark.
     pub fn from_parts(style: usize, dark: bool) -> Appearance {
         match (style, dark) {
             (1, false) => Appearance::ClearLight,
@@ -225,7 +244,9 @@ impl Appearance {
 
 /// A value that looks can override in part: a patch holds only the fields that were changed.
 pub trait Patchable: Copy + PartialEq {
+    /// What a look changed of it: only what differs.
     type Patch: Copy + PartialEq + Default + Serialize + serde::de::DeserializeOwned;
+    /// The settings with a look's changes made.
     fn apply(&self, patch: &Self::Patch) -> Self;
     /// The patch that makes `base` into `new`.
     fn diff(base: &Self, new: &Self) -> Self::Patch;
@@ -238,12 +259,14 @@ pub trait Patchable: Copy + PartialEq {
 /// every look that did not set that field itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variants<T: Patchable> {
+    /// the settings of the default look
     pub default: T,
     /// dark, clear (light), clear (dark), tinted (light), tinted (dark)
     pub slots: [T::Patch; 5],
 }
 
 impl<T: Patchable> Variants<T> {
+    /// The same settings in every look.
     pub fn new(default: T) -> Variants<T> {
         Variants { default, slots: Default::default() }
     }
@@ -290,7 +313,7 @@ impl<T: Patchable> Variants<T> {
 
     /// Does look `a` change something itself (always true for the default)?
     pub fn is_set(&self, a: Appearance) -> bool {
-        a.slot().map_or(true, |i| self.slots[i] != T::Patch::default())
+        a.slot().is_none_or(|i| self.slots[i] != T::Patch::default())
     }
 
     /// Make `a` inherit everything again.
@@ -348,6 +371,7 @@ fn pick<T: PartialEq + Copy>(base: T, new: T) -> Option<T> {
 /// The glass settings a look changed.
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(missing_docs)]
 pub struct GlassPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -435,6 +459,7 @@ impl Patchable for Glass {
 /// The settings of a layer or group that a look changed.
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(missing_docs)]
 pub struct PropsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
@@ -492,6 +517,7 @@ impl Patchable for Props {
 /// The plate settings that a look changed.
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(missing_docs)]
 pub struct BackgroundPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
@@ -522,6 +548,7 @@ impl Patchable for Background {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Glass {
+    /// whether the layer is glass at all
     pub enabled: bool,
     /// light caught by the edges, 0 .. 1
     pub specular: f32,
@@ -531,7 +558,9 @@ pub struct Glass {
     pub refraction: f32,
     /// how much the layer lets through of what is behind, 0 .. 1
     pub translucency: f32,
+    /// what colour its shadow has
     pub shadow: ShadowKind,
+    /// how dark the shadow is
     pub shadow_amount: f32,
     /// the light and shade of a rounded edge (an embossed look), 0 .. 1
     pub bevel: f32,
@@ -560,8 +589,11 @@ pub const MAX_BLOBS: usize = 6;
 /// box's longer side) and its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Blob {
+    /// the middle of the spot, 0 to 1 across and down
     pub at: [f32; 2],
+    /// how far it reaches
     pub size: f32,
+    /// its colour
     pub colour: [f32; 3],
 }
 
@@ -569,7 +601,9 @@ pub struct Blob {
 /// `count` spots of `spots` are in use; none means a plain gradient.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Blobs {
+    /// how many of `spots` are used
     pub count: u8,
+    /// the spots, the used ones first
     pub spots: [Blob; MAX_BLOBS],
 }
 
@@ -580,6 +614,7 @@ impl Default for Blobs {
 }
 
 impl Blobs {
+    /// Whether there are no spots.
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -595,6 +630,7 @@ impl Blobs {
         s
     }
 
+    /// The spots that are used.
     pub fn used(&self) -> &[Blob] {
         &self.spots[..(self.count as usize).min(MAX_BLOBS)]
     }
@@ -621,6 +657,7 @@ impl Blobs {
         true
     }
 
+    /// Takes the spot at `i` away.
     pub fn remove(&mut self, i: usize) {
         let n = self.count as usize;
         if i < n {
@@ -651,10 +688,15 @@ impl Blobs {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Gradient {
+    /// the colour it begins with
     pub a: [f32; 3],
+    /// the colour it ends with
     pub b: [f32; 3],
+    /// the way it runs, in degrees
     pub angle: f32,
+    /// from the middle outwards instead of along a line
     pub radial: bool,
+    /// spots of colour instead of the two (none: the two)
     #[serde(skip_serializing_if = "Blobs::is_empty")]
     pub blobs: Blobs,
 }
@@ -669,8 +711,11 @@ impl Default for Gradient {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Props {
+    /// whether it is drawn
     pub visible: bool,
+    /// 0 to 1
     pub opacity: f32,
+    /// how it is put on what lies under it
     pub blend: Blend,
     /// the whole layer painted in this one colour instead of its own
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -680,7 +725,9 @@ pub struct Props {
     pub gradient: Option<Gradient>,
     /// shift as a fraction of the icon, and size factor
     pub offset: [f32; 2],
+    /// its size: 1 is the whole canvas
     pub scale: f32,
+    /// the glass it is made of
     pub glass: Glass,
     /// for a group
     pub glass_mode: GlassMode,
@@ -696,10 +743,15 @@ impl Default for Props {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Background {
+    /// the outline of the plate
     pub shape: Shape,
+    /// what it is filled with
     pub fill: FillKind,
+    /// the colour at its top
     pub top: [f32; 3],
+    /// ... and at its bottom
     pub bottom: [f32; 3],
+    /// the glass of the plate
     pub glass: Glass,
 }
 
@@ -709,33 +761,46 @@ impl Default for Background {
     }
 }
 
+/// One drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// a whole SVG document with this one shape in it (so a layer needs nothing else)
     pub svg: String,
+    /// its settings in every look
     pub props: Variants<Props>,
 }
 
+/// Layers and groups moved and set together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
+    /// what is in it, the back first
     pub children: Vec<Node>,
+    /// its settings in every look
     pub props: Variants<Props>,
 }
 
+/// What a node is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
+    /// a drawing
     Layer(Layer),
+    /// more nodes
     Group(Group),
 }
 
+/// A layer or a group, as it stands in the list of them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
+    /// its number, its own in the document
     pub id: u32,
+    /// the name shown to the user
     pub name: String,
+    /// what it is
     pub kind: Kind,
 }
 
 impl Node {
+    /// Its settings in every look.
     pub fn props(&self) -> &Variants<Props> {
         match &self.kind {
             Kind::Layer(l) => &l.props,
@@ -743,6 +808,7 @@ impl Node {
         }
     }
 
+    /// Its settings, to change.
     pub fn props_mut(&mut self) -> &mut Variants<Props> {
         match &mut self.kind {
             Kind::Layer(l) => &mut l.props,
@@ -750,6 +816,7 @@ impl Node {
         }
     }
 
+    /// What is in it (nothing in a layer).
     pub fn children(&self) -> &[Node] {
         match &self.kind {
             Kind::Group(g) => &g.children,
@@ -763,7 +830,9 @@ impl Node {
 pub struct IconDoc {
     /// the name of the icon it is made for (`firefox`)
     pub name: String,
+    /// the plate
     pub background: Variants<Background>,
+    /// the layers and groups, the back first
     pub nodes: Vec<Node>,
     /// the empty border around the icon as a fraction, room for shadows
     pub margin: f32,
@@ -773,6 +842,7 @@ pub struct IconDoc {
     pub bases: [Base; 6],
     /// a program's icon, or a folder or a kind of file (no plate; written into `places` / `mimetypes` of the themes)
     pub context: IconContext,
+    /// the number the next new node gets (`fresh_id`)
     pub next_id: u32,
 }
 
@@ -790,6 +860,7 @@ pub enum Base {
 }
 
 impl Base {
+    /// The number a file keeps it as.
     pub fn code(self) -> u8 {
         match self {
             Base::Own => 0,
@@ -798,6 +869,7 @@ impl Base {
         }
     }
 
+    /// The other way; an unknown number is `Own`.
     pub fn from_code(c: u8) -> Base {
         match c {
             1..=6 => Base::Look(Appearance::ALL[c as usize - 1]),
@@ -811,6 +883,7 @@ impl Base {
 const NO_ICON_TINT: [f32; 3] = [0.42, 0.34, 0.80];
 
 impl IconDoc {
+    /// An empty document.
     pub fn new(name: &str) -> IconDoc {
         IconDoc { name: name.to_string(), background: Variants::new(Background::default()), nodes: Vec::new(), margin: 0.05, icon_tint: None, bases: [Base::Own; 6], context: IconContext::App, next_id: 1 }
     }
@@ -836,12 +909,14 @@ impl IconDoc {
         }
     }
 
+    /// A number no node has yet.
     pub fn fresh_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
+    /// The node numbered `id`, however deep.
     pub fn find(&self, id: u32) -> Option<&Node> {
         fn walk(nodes: &[Node], id: u32) -> Option<&Node> {
             nodes.iter().find_map(|n| if n.id == id { Some(n) } else { walk(n.children(), id) })
@@ -849,6 +924,7 @@ impl IconDoc {
         walk(&self.nodes, id)
     }
 
+    /// The node numbered `id`, to change.
     pub fn find_mut(&mut self, id: u32) -> Option<&mut Node> {
         fn walk(nodes: &mut [Node], id: u32) -> Option<&mut Node> {
             for n in nodes {
@@ -1195,11 +1271,11 @@ struct Reader<'a> {
     version: u8,
 }
 
-type Res<T> = Result<T, String>;
+type Res<T> = Result<T, Error>;
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Res<&'a [u8]> {
-        let end = self.at.checked_add(n).filter(|e| *e <= self.data.len()).ok_or("the file ends too early")?;
+        let end = self.at.checked_add(n).filter(|e| *e <= self.data.len()).ok_or_else(|| Error::Damaged("the file ends too early".into()))?;
         let s = &self.data[self.at..end];
         self.at = end;
         Ok(s)
@@ -1218,7 +1294,7 @@ impl<'a> Reader<'a> {
     }
     fn str(&mut self) -> Res<String> {
         let n = self.u32()? as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "a text is not valid UTF-8".to_string())
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| damaged("a text is not valid UTF-8"))
     }
     fn rgb(&mut self) -> Res<[f32; 3]> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
@@ -1228,7 +1304,7 @@ impl<'a> Reader<'a> {
     }
     fn coded<T>(&mut self, from: fn(u8) -> Option<T>) -> Res<T> {
         let c = self.u8()?;
-        from(c).ok_or_else(|| format!("unknown code {c}"))
+        from(c).ok_or_else(|| damaged(format!("unknown code {c}")))
     }
     fn glass(&mut self) -> Res<Glass> {
         Ok(Glass {
@@ -1260,7 +1336,7 @@ impl<'a> Reader<'a> {
         if self.version >= 5 {
             let n = self.u8()? as usize;
             if n > MAX_BLOBS {
-                return Err("a gradient has too many blobs".into());
+                return Err(Error::TooBig("a gradient has too many blobs".into()));
             }
             for i in 0..n {
                 blobs.spots[i] = Blob { at: [self.f32()?, self.f32()?], size: self.f32()?, colour: self.rgb()? };
@@ -1334,16 +1410,16 @@ impl<'a> Reader<'a> {
             // the first versions kept whole copies for the looks they set: what differs from the default is the patch
             1 => {
                 // a dark and a mono variant; the mono one is the tinted (light) look now
-                if let Some(x) = self.opt(|r| value(r))? {
+                if let Some(x) = self.opt(value)? {
                     v.slots[0] = T::diff(&default, &x);
                 }
-                if let Some(x) = self.opt(|r| value(r))? {
+                if let Some(x) = self.opt(value)? {
                     v.slots[3] = T::diff(&default, &x);
                 }
             }
             2 => {
                 for i in 0..5 {
-                    if let Some(x) = self.opt(|r| value(r))? {
+                    if let Some(x) = self.opt(value)? {
                         v.slots[i] = T::diff(&default, &x);
                     }
                 }
@@ -1358,7 +1434,7 @@ impl<'a> Reader<'a> {
     }
     fn node(&mut self, depth: u32) -> Res<Node> {
         if depth > 64 {
-            return Err("groups are nested too deeply".into());
+            return Err(Error::TooBig("groups are nested too deeply".into()));
         }
         let id = self.u32()?;
         let name = self.str()?;
@@ -1373,7 +1449,7 @@ impl<'a> Reader<'a> {
                 }
                 Kind::Group(Group { children, props })
             }
-            k => return Err(format!("unknown node kind {k}")),
+            k => return Err(Error::Damaged(format!("unknown node kind {k}"))),
         };
         Ok(Node { id, name, kind })
     }
@@ -1425,32 +1501,32 @@ fn encode_as(doc: &IconDoc, version: u8, magic: &[u8; 8]) -> Vec<u8> {
 }
 
 /// The document in the bytes of a `.memicon` file.
-pub fn decode(bytes: &[u8]) -> Result<IconDoc, String> {
+pub fn decode(bytes: &[u8]) -> Result<IconDoc, Error> {
     if bytes.len() < 17 || (&bytes[..8] != MAGIC && &bytes[..8] != MAGIC_V7 && &bytes[..8] != MAGIC_V6 && &bytes[..8] != MAGIC_V5 && &bytes[..8] != MAGIC_V4 && &bytes[..8] != MAGIC_V3 && &bytes[..8] != MAGIC_V2 && &bytes[..8] != MAGIC_V1) {
-        return Err("this is not a .memicon file".into());
+        return Err(Error::Foreign("this is not a .memicon file".into()));
     }
     let version = if &bytes[..8] == MAGIC_V1 { 1 } else if &bytes[..8] == MAGIC_V2 { 2 } else if &bytes[..8] == MAGIC_V3 { 3 } else if &bytes[..8] == MAGIC_V4 { 4 } else if &bytes[..8] == MAGIC_V5 { 5 } else if &bytes[..8] == MAGIC_V6 { 6 } else if &bytes[..8] == MAGIC_V7 { 7 } else { 8 };
     let flags = bytes[8];
     let raw_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
     if raw_len > 256 << 20 {
-        return Err("the file claims to be too big".into());
+        return Err(Error::TooBig("the file claims to be too big".into()));
     }
     let (body, tail) = bytes[13..].split_at(bytes.len() - 13 - 4);
     let crc = u32::from_le_bytes(tail.try_into().unwrap());
     let raw = if flags & 1 != 0 {
         let mut out = Vec::with_capacity(raw_len);
-        DeflateDecoder::new(body).take(raw_len as u64 + 1).read_to_end(&mut out).map_err(|e| format!("cannot unpack the file: {e}"))?;
+        DeflateDecoder::new(body).take(raw_len as u64 + 1).read_to_end(&mut out).map_err(|e| damaged(format!("cannot unpack the file: {e}")))?;
         out
     } else {
         body.to_vec()
     };
     if raw.len() != raw_len {
-        return Err("the file is damaged (wrong length)".into());
+        return Err(Error::Damaged("the file is damaged (wrong length)".into()));
     }
     let mut check = Crc::new();
     check.update(&raw);
     if check.sum() != crc {
-        return Err("the file is damaged (checksum)".into());
+        return Err(Error::Damaged("the file is damaged (checksum)".into()));
     }
     let mut r = Reader { data: &raw, at: 0, version };
     let name = r.str()?;
@@ -1463,7 +1539,7 @@ pub fn decode(bytes: &[u8]) -> Result<IconDoc, String> {
             *b = Base::from_code(r.u8()?);
         }
     }
-    let context = if version >= 7 { IconContext::from_code(r.u8()?).ok_or("unknown icon context")? } else { IconContext::App };
+    let context = if version >= 7 { IconContext::from_code(r.u8()?).ok_or_else(|| Error::Unsupported("unknown icon context".into()))? } else { IconContext::App };
     let next_id = r.u32()?;
     let n = r.u32()? as usize;
     let mut nodes = Vec::new();
@@ -1471,26 +1547,27 @@ pub fn decode(bytes: &[u8]) -> Result<IconDoc, String> {
         nodes.push(r.node(0)?);
     }
     if r.at != raw.len() {
-        return Err("the file has extra data at the end".into());
+        return Err(Error::Damaged("the file has extra data at the end".into()));
     }
     Ok(IconDoc { name, background, nodes, margin, icon_tint, bases, context, next_id })
 }
 
-pub fn save(path: &Path, doc: &IconDoc) -> Result<(), String> {
+/// Writes the document, as `.sommerso` or `.memicon` by the name of the file. A crash never leaves half a file.
+pub fn save(path: &Path, doc: &IconDoc) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir)?;
     }
     // written next to the file first, so that a crash never leaves half a file
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let bytes = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::sommerso::EXTENSION)) { crate::sommerso::encode(doc)? } else { encode(doc) };
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    std::fs::write(&tmp, bytes)?;
+    Ok(std::fs::rename(&tmp, path)?)
 }
 
 /// A `.sommerso` or a `.memicon` file, by what is in it.
-pub fn load(path: &Path) -> Result<IconDoc, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+pub fn load(path: &Path) -> Result<IconDoc, Error> {
+    let bytes = std::fs::read(path)?;
     if bytes.starts_with(b"PK") { crate::sommerso::decode(&bytes) } else { decode(&bytes) }
 }
 
