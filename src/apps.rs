@@ -160,7 +160,7 @@ pub fn scan() -> Vec<AppEntry> {
 const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 20] = [
     ("memrium_settings", SETTINGS_ID, "Settings", "Desktop Settings", "preferences-system", "preferences appearance theme wallpaper layout windows 11 7 mac настройки налаштування", &["Settings"]),
     ("memrium_files", "memrium-files", "Files", "File Manager", "memrium-files", "folder browse explorer finder dolphin documents downloads", &["Utility", "FileManager"]),
-    ("memrium_mixer", "memrium-mixer", "Memrium Mixer", "Sound Mixer", "multimedia-volume-control", "sound audio volume mixer patchbay pipewire speakers headphones microphone helvium pavucontrol звук мікшер гучність", &["AudioVideo", "Audio", "Mixer"]),
+    ("memrium_mixer", "memrium-mixer", "Memrium Mixer", "Sound Mixer", "memrium-mixer", "sound audio volume mixer patchbay pipewire speakers headphones microphone helvium pavucontrol звук мікшер гучність", &["AudioVideo", "Audio", "Mixer"]),
     ("memrium_calc", "memrium-calc", "Memrium Calculator", "Calculator", "memrium-calc", "calc math sum arithmetic numbers", &["Utility", "Calculator"]),
     ("memrium_endorphin", "memrium-endorphin", "Memrium Endorphin", "Media Player", "memrium-endorphin", "video audio music movie mpv film", &["AudioVideo", "Player"]),
     ("memrium_snake", "memrium-snake", "Memrium Snake", "Game", "memrium-snake", "snake game arcade retro nokia", &["Game", "ArcadeGame"]),
