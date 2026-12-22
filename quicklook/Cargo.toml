@@ -1,0 +1,14 @@
+[package]
+name = "memrium-quicklook"
+version = "0.1.0"
+edition = "2021"
+description = "Quick Look: a preview of a file (picture, film frame, cover, text, document, font, 3D model, PDF, archive, folder, Markdown) made on threads, and the card that shows it over a window."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+chebrium = { git = "https://github.com/Supchik22/chebrium" }
+memrium-core = { path = ".." }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+roxmltree = "0.20"
+ttf-parser = "0.25"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2"] }

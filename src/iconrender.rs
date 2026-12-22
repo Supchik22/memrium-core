@@ -255,48 +255,117 @@ fn box3(a: &mut [f64], b: &mut [f64], len: usize, r: usize) {
 fn blur_part(plane: &mut [f32], n: usize, r: usize, w: Rect, cols: (usize, usize), pad: &mut Vec<f64>) {
     let len = w.x1 - w.x0;
     let size = (len + 2 * r) * LANES;
-    pad.clear();
-    pad.resize(2 * size, 0.0);
-    let (a, b) = pad.split_at_mut(size);
-    let mut y = w.y0;
-    while y < w.y1 {
+    let rows_of = |pad: &mut Vec<f64>, plane: Shared, y: usize| {
+        pad.clear();
+        pad.resize(2 * size, 0.0);
+        let (a, b) = pad.split_at_mut(size);
         let rows = (w.y1 - y).min(LANES);
         for l in 0..rows {
-            for (k, &v) in plane[(y + l) * n + w.x0..(y + l) * n + w.x1].iter().enumerate() {
+            // SAFETY: rows y .. y + LANES are this call's alone
+            let row = unsafe { plane.row(y + l, w.x0, w.x1) };
+            for (k, &v) in row.iter().enumerate() {
                 a[(r + k) * LANES + l] = v as f64;
             }
         }
         box3(a, b, len, r);
         for l in 0..rows {
-            for (k, v) in plane[(y + l) * n + w.x0..(y + l) * n + w.x1].iter_mut().enumerate() {
+            let row = unsafe { plane.row(y + l, w.x0, w.x1) };
+            for (k, v) in row.iter_mut().enumerate() {
                 *v = b[(r + k) * LANES + l] as f32;
             }
         }
-        y += rows;
-    }
-    let len = w.y1 - w.y0;
-    let size = (len + 2 * r) * LANES;
-    pad.clear();
-    pad.resize(2 * size, 0.0);
-    let (a, b) = pad.split_at_mut(size);
-    let mut x = cols.0;
-    while x < cols.1 {
+    };
+    let height = w.y1 - w.y0;
+    let csize = (height + 2 * r) * LANES;
+    let cols_of = |pad: &mut Vec<f64>, plane: Shared, x: usize| {
+        pad.clear();
+        pad.resize(2 * csize, 0.0);
+        let (a, b) = pad.split_at_mut(csize);
         let lanes = (cols.1 - x).min(LANES);
-        for k in 0..len {
-            let (from, to) = (&plane[(w.y0 + k) * n + x..(w.y0 + k) * n + x + lanes], &mut a[(r + k) * LANES..(r + k) * LANES + lanes]);
+        for k in 0..height {
+            // SAFETY: columns x .. x + LANES are this call's alone
+            let from = unsafe { plane.row(w.y0 + k, x, x + lanes) };
             for l in 0..lanes {
-                to[l] = from[l] as f64;
+                a[(r + k) * LANES + l] = from[l] as f64;
             }
         }
-        box3(a, b, len, r);
-        for k in 0..len {
-            let (from, to) = (&b[(r + k) * LANES..(r + k) * LANES + lanes], &mut plane[(w.y0 + k) * n + x..(w.y0 + k) * n + x + lanes]);
+        box3(a, b, height, r);
+        for k in 0..height {
+            let to = unsafe { plane.row(w.y0 + k, x, x + lanes) };
             for l in 0..lanes {
-                to[l] = from[l] as f32;
+                to[l] = b[(r + k) * LANES + l] as f32;
             }
         }
-        x += lanes;
+    };
+    let plane = Shared(plane.as_mut_ptr(), n);
+    let row_runs: Vec<usize> = (w.y0..w.y1).step_by(LANES).collect();
+    let col_runs: Vec<usize> = (cols.0..cols.1).step_by(LANES).collect();
+    let threads = wide_threads(len * height);
+    if threads <= 1 {
+        for &y in &row_runs {
+            rows_of(pad, plane, y);
+        }
+        for &x in &col_runs {
+            cols_of(pad, plane, x);
+        }
+        return;
     }
+    // (on all cores: runs of rows, then runs of columns, handed out in turn, each thread with its own pad)
+    for (runs, by_rows) in [(&row_runs, true), (&col_runs, false)] {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    let mut pad = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&at) = runs.get(k) else { break };
+                        if by_rows {
+                            rows_of(&mut pad, plane, at)
+                        } else {
+                            cols_of(&mut pad, plane, at)
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// A plane (`n` across) that threads write disjoint parts of.
+#[derive(Clone, Copy)]
+struct Shared(*mut f32, usize);
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    /// Pixels `x0 .. x1` of row `y`.
+    ///
+    /// SAFETY: in the plane, and no other thread is given any of them meanwhile.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, y: usize, x0: usize, x1: usize) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(y * self.1 + x0), x1 - x0) }
+    }
+}
+
+thread_local! {
+    /// Whether the passes over a picture drawn on this thread may take all the cores: only where one picture is drawn at a
+    /// time and someone waits for it (the editor's preview, an object being turned); a theme, drawn an icon a core on all
+    /// of them already, is not helped.
+    static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets the passes over the pictures drawn on this thread take all the cores (see `WIDE`).
+pub fn use_all_cores(on: bool) {
+    WIDE.with(|w| w.set(on));
+}
+
+/// The threads for a pass over `pixels` pixels: 1 when it is small or the cores are not to be taken.
+pub(crate) fn wide_threads(pixels: usize) -> usize {
+    if !WIDE.with(|w| w.get()) || pixels < 128 * 128 {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
 
 /// The blur of a plane that is empty outside `filled`: only the part the blur reaches is worked on (the rest stays empty, as
@@ -476,6 +545,32 @@ fn hash_of(parts: &[&dyn Fn(&mut std::collections::hash_map::DefaultHasher)]) ->
 }
 
 /// Draws documents. It keeps the rasters of layers, so that changing a setting does not draw the SVGs again.
+/// One picture of `Renderer::render_many`: a look, without its plate or with it, `n` pixels, the tinted looks in the colour
+/// `tint` instead of the accent.
+#[derive(Clone, Copy, Debug)]
+pub struct Want {
+    pub look: Appearance,
+    pub bare: bool,
+    pub n: u32,
+    pub tint: Option<[f32; 3]>,
+}
+
+/// What `render_many` has gathered so far.
+#[derive(Default)]
+struct Gather {
+    job: gpu::Job,
+    pictures: Vec<Gathered>,
+}
+
+/// The glass edge to put on a picture (`edge_glow`): the plate's mask, how much, where the light is.
+type Edge = (Arc<Vec<f32>>, f32, (f32, f32));
+
+enum Gathered {
+    /// the next picture of the job
+    Card,
+    Done(RgbaImage),
+}
+
 #[derive(Default)]
 pub struct Renderer {
     rasters: HashMap<(u64, u32), Arc<RgbaImage>>,
@@ -497,22 +592,34 @@ pub struct Renderer {
     pub tint_override: Option<[f32; 3]>,
     /// the tinted looks take the colour of each icon instead of the accent (drawn by `render`, which finds that colour)
     pub tint_by_icon: bool,
-    /// the buffers on the graphics card, for each size drawn there
-    gpu: HashMap<u32, gpu::Ctx>,
+    /// the pictures `render_many` is gathering: `render` leaves them here instead of drawing them
+    gather: Option<Gather>,
     /// the coverage of the plate's shape: (shape, size, corner)
     masks: HashMap<(u8, u32, u32), Arc<Vec<f32>>>,
+    /// the wallpaper last resized, and what it was made of
+    behind: Option<(Arc<RgbaImage>, Arc<RgbaImage>)>,
+    /// the plate's masks blurred for its glass edge
+    blurs: HashMap<(u8, u32, u32), Blurs>,
     /// pictures of the plate alone (on nothing), as the processor draws them
     plates: Vec<(PlateKey, Arc<Buf>)>,
     /// the dark look is being drawn from the settings of another look
     in_dark: bool,
     /// draw 3D objects roughly, as the editor does while something is dragged
     pub draft: bool,
+    /// how many rays a side of a pixel the rough pictures have (0: one ray, with half the bounces in glass and no jitter;
+    /// as many as [`Renderer::full_samples`]: as careful as the final picture, and the same)
+    pub draft_samples: u32,
+    /// draw 3D objects with one ray a pixel (sharp, a little rough at the edges): the editor's first picture once a drag is
+    /// over, before the careful one
+    pub quick: bool,
     /// the colour of the icon being drawn, when its plate is to be of that colour (`GlassTune::dress`)
     own: Option<[f32; 3]>,
     /// the icon being drawn is a folder or a file (`IconContext::is_object`): its layers are not dressed
     object: bool,
     /// the colours found of icons: by all that the layers of a document are
     colours: HashMap<u64, [f32; 3]>,
+    /// draw a theme's pictures again even where they are there already, drawn from the very same (`write_pages`)
+    redraw: bool,
     /// the sizes a theme is written in now, when not all of them (`theme_size_steps`)
     sizes: Option<&'static [u32]>,
     /// the SVGs of layers as they were read (None: not an SVG that can be drawn)
@@ -591,6 +698,8 @@ pub struct GlassTune {
     pub edge_dark: f32,
     /// the glass gets deeper in its own colour (a power of it) all along its edge, inside it; 0 adds nothing
     pub inner_dark: f32,
+    /// how many times wider the edge line of the plate is than that of the layers on it
+    pub plate_edge: f32,
 }
 
 /// How a clear icon is made: its symbol and its plate. The colours of the artwork go in all but `Colour`.
@@ -723,7 +832,7 @@ impl GlassTune {
     /// the settings that change nothing: every factor 1, nothing added
     const NEUTRAL: GlassTune = GlassTune {
         specular: 1.0, blur: 1.0, refraction: 1.0, translucency: 1.0, shadow: 1.0, light: 231.5, shadow_dist: 1.0, shadow_soft: 1.0, corner: 1.0, sharp: 1.0, colour_clear: false,
-        bevel: 0.0, bevel_width: 1.0, inner_shadow: 0.0, glow: 0.0, rim: 1.0, sheen: 1.0, edge_line: 1.0, edge_width: 1.0, edge_sharp: 1.0, lens_width: 1.0, dispersion: 1.0, inner_bend: 1.0, soft_light: 1.0, plate: Shape::Squircle, clear: ClearStyle::Frost, dress: true, edge_glow: 0.0, hue_mix: 0.0, edge_dark: 0.0, inner_dark: 0.0,
+        bevel: 0.0, bevel_width: 1.0, inner_shadow: 0.0, glow: 0.0, rim: 1.0, sheen: 1.0, edge_line: 1.0, edge_width: 1.0, edge_sharp: 1.0, lens_width: 1.0, dispersion: 1.0, inner_bend: 1.0, soft_light: 1.0, plate: Shape::Squircle, clear: ClearStyle::Frost, dress: true, edge_glow: 0.0, hue_mix: 0.0, edge_dark: 0.0, inner_dark: 0.0, plate_edge: 1.0,
     };
 }
 
@@ -787,7 +896,7 @@ impl GlassTune {
             clear,
             dress: at(26, 1.0) > 0.5,
             edge_glow: at(27, t.edge_glow),
-            hue_mix: at(28, n.hue_mix), edge_dark: at(29, n.edge_dark), inner_dark: at(30, n.inner_dark),
+            hue_mix: at(28, n.hue_mix), edge_dark: at(29, n.edge_dark), inner_dark: at(30, n.inner_dark), plate_edge: at(31, n.plate_edge),
             specular: at(0, t.specular), blur: at(1, t.blur), refraction: at(2, t.refraction), translucency: at(3, t.translucency), shadow: at(4, t.shadow),
             light: at(5, t.light), shadow_dist: at(6, t.shadow_dist), shadow_soft: at(7, t.shadow_soft), corner: at(8, t.corner), sharp: at(9, t.sharp),
             colour_clear: clear == ClearStyle::Colour,
@@ -810,9 +919,14 @@ impl GlassTune {
             self.specular, self.blur, self.refraction, self.translucency, self.shadow, self.light, self.shadow_dist, self.shadow_soft, self.corner, self.sharp,
             self.colour_clear as u8 as f32, self.plate.code() as f32, self.bevel, self.bevel_width, self.inner_shadow, self.glow, self.rim, self.sheen,
             self.edge_line, self.lens_width, self.dispersion, self.inner_bend, self.soft_light, self.edge_width, self.edge_sharp,
-            self.clear.code() as f32, self.dress as u8 as f32, self.edge_glow, self.hue_mix, self.edge_dark, self.inner_dark,
+            self.clear.code() as f32, self.dress as u8 as f32, self.edge_glow, self.hue_mix, self.edge_dark, self.inner_dark, self.plate_edge,
         ];
         let _ = std::fs::write(path, v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ") + "\n");
+    }
+
+    /// The tuning the plate is drawn with.
+    fn for_plate(&self) -> GlassTune {
+        GlassTune { edge_width: self.edge_width * self.plate_edge, ..*self }
     }
 
     fn apply(&self, g: Glass) -> Glass {
@@ -862,6 +976,16 @@ struct Place {
 }
 
 impl Renderer {
+    /// The rays a side of a pixel of a careful picture of 3D objects `n` pixels across: 3 by 3 for a small icon, where
+    /// every pixel shows; 2 by 2 for a big one, as smooth to the eye and twice as quick.
+    pub fn full_samples(n: usize) -> u32 {
+        if n <= 384 {
+            3
+        } else {
+            2
+        }
+    }
+
     pub fn new() -> Renderer {
         Renderer::default()
     }
@@ -911,9 +1035,13 @@ impl Renderer {
 
     fn find_colour(&mut self, doc: &IconDoc) -> [f32; 3] {
         let (bare, over, own) = (self.bare, self.tint_override.take(), self.own.take());
+        // (a picture of its own, drawn now, whatever `render_many` is gathering; always by the processor: the card's differs
+        // by a hair, and the mark of a theme's picture holds this colour)
+        let (gather, cpu) = (self.gather.take(), std::mem::replace(&mut self.cpu, true));
         self.bare = true;
         let img = self.render_as(doc, Appearance::Default, 64);
         self.bare = bare;
+        (self.gather, self.cpu) = (gather, cpu);
         self.tint_override = over;
         self.own = own;
         let (mut sum, mut w_sum) = ([0.0f32; 3], 0.0f32);
@@ -1140,24 +1268,100 @@ impl Renderer {
             return img;
         }
         // (the tests check the sums of the processor's version)
-        let mut img = None;
-        // (3D objects are traced on the processor)
-        if !self.cpu && !cfg!(test) && !doc.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if crate::solid::Solid::is(&l.svg))) {
-            img = gpu::render(self, doc, app, n);
-        }
-        let mut img = match img {
-            Some(img) => img,
-            None => self.render_cpu(doc, app, n),
-        };
-        // the glass edge goes round the plate (not round the picture's alpha: the shadow under the plate would get it too)
-        if self.tune.edge_glow > 0.0 && !self.bare && !self.flat {
-            let bg = self.plate_for(doc, app);
-            if bg.shape != Shape::None && bg.fill != FillKind::None {
-                let mask = self.mask(bg.shape, n);
-                edge_glow(&mut img, &mask, self.tune.edge_glow, self.tune.light_toward());
+        let mut on_card = None;
+        // (in a theme build the few icons with 3D objects are the processor's: they would hold the card for longer than the
+        // hundreds of flat ones that wait for it)
+        let apart = self.share_card && doc.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if crate::solid::Solid::is(&l.svg)));
+        if !self.cpu && !apart && !cfg!(test) && gpu::there() {
+            let mut job = self.gather.as_mut().map(|g| std::mem::take(&mut g.job)).unwrap_or_default();
+            let written = gpu::write(self, &mut job, doc, app, n);
+            if let Some(g) = &mut self.gather {
+                g.job = job;
+                on_card = written.then(|| RgbaImage::new(0, 0));
+            } else if written {
+                on_card = gpu::run(job, self.share_card).and_then(|mut v| v.pop());
             }
         }
+        if let (Some(g), Some(img)) = (&mut self.gather, &on_card) {
+            g.pictures.push(Gathered::Card);
+            return img.clone();
+        }
+        // the glass edge goes round the plate (not round the picture's alpha: the shadow under the plate would get it too);
+        // the card has put it on already
+        let edge = if on_card.is_none() { self.edge(doc, app) } else { None };
+        let mut img = on_card.unwrap_or_else(|| self.render_cpu(doc, app, n));
+        if let Some((shape, amount, light)) = edge {
+            let mask = self.mask(shape, n);
+            edge_glow(&mut img, &mask, amount, light);
+        }
+        if let Some(g) = &mut self.gather {
+            g.pictures.push(Gathered::Done(std::mem::take(&mut img)));
+        }
         img
+    }
+
+    /// The glass edge round the plate in look `app`: the plate's shape, how strong the edge is and where its light comes from.
+    fn edge(&self, doc: &IconDoc, app: Appearance) -> Option<(Shape, f32, (f32, f32))> {
+        if self.tune.edge_glow <= 0.0 || self.bare || self.flat {
+            return None;
+        }
+        let bg = self.plate_for(doc, app);
+        (bg.shape != Shape::None && bg.fill != FillKind::None).then(|| (bg.shape, self.tune.edge_glow, self.tune.light_toward()))
+    }
+
+    /// The wallpaper `bd` made `n` wide (the last one is kept: it is the same picture after picture).
+    fn backdrop_at(&mut self, bd: Arc<RgbaImage>, n: u32) -> Arc<RgbaImage> {
+        if let Some((_, img)) = self.behind.as_ref().filter(|(of, img)| Arc::ptr_eq(of, &bd) && img.width() == n) {
+            return img.clone();
+        }
+        let img = Arc::new(image::imageops::resize(&*bd, n, n, image::imageops::FilterType::Triangle));
+        self.behind = Some((bd, img.clone()));
+        img
+    }
+
+    /// `edge_blurs` of the plate's mask.
+    fn mask_blurs(&mut self, shape: Shape, n: u32) -> Blurs {
+        let mask = self.mask(shape, n);
+        self.blurs.entry((shape.code(), n, self.tune.corner.to_bits())).or_insert_with(|| Arc::new(edge_blurs(&mask, n as usize))).clone()
+    }
+
+    /// Several pictures of `doc` at once, in the order of `wants`: the card draws them in one go, many times quicker than one
+    /// by one when they are small.
+    pub fn render_many(&mut self, doc: &IconDoc, wants: &[Want]) -> Vec<RgbaImage> {
+        let own = (self.bare, self.tint_override);
+        // (the card has enough to do: nothing is written down for it)
+        if !self.cpu && self.share_card && gpu::busy() {
+            self.cpu = true;
+            let done = self.render_many(doc, wants);
+            self.cpu = false;
+            return done;
+        }
+        self.gather = Some(Gather::default());
+        for w in wants {
+            (self.bare, self.tint_override) = (w.bare, w.tint);
+            self.render(doc, w.look, w.n);
+        }
+        let Gather { job, pictures } = self.gather.take().unwrap_or_default();
+        let mut card = gpu::run(job, self.share_card).map(|v| v.into_iter());
+        let cpu = std::mem::replace(&mut self.cpu, true);
+        let done = pictures
+            .into_iter()
+            .zip(wants)
+            .map(|(p, w)| match p {
+                Gathered::Done(img) => img,
+                Gathered::Card => match card.as_mut().and_then(|c| c.next()) {
+                    Some(img) => img,
+                    // (the card is busy: the processor)
+                    None => {
+                        (self.bare, self.tint_override) = (w.bare, w.tint);
+                        self.render(doc, w.look, w.n)
+                    }
+                },
+            })
+            .collect();
+        self.cpu = cpu;
+        (self.bare, self.tint_override) = own;
+        done
     }
 
     /// `render` on the processor.
@@ -1209,7 +1413,7 @@ impl Renderer {
         // the plate is glass like any layer, but nothing clips its shadow
         let plate_glass = if self.flat { primitive_glass(bg.glass) } else { self.tune.apply(bg.glass) };
         if !self.bare {
-            composite(&mut accum, plate, &Props { glass: plate_glass, ..Props::default() }, None, &self.tune);
+            composite(&mut accum, plate, &Props { glass: plate_glass, ..Props::default() }, None, &self.tune.for_plate());
         }
         if let Some(key) = plate_key {
             if self.plates.len() >= 40 {
@@ -1273,50 +1477,89 @@ impl Renderer {
         }
     }
 
+    /// The 3D object a layer is, in the colours of the look, and where it is in a picture `n` wide.
+    fn solid_of(&self, layer: &Layer, p: &Props, app: Appearance, n: usize, place: Place) -> Option<(crate::solid::Solid, crate::solid::View)> {
+        use crate::solid;
+        let mut s = solid::Solid::from_svg(&layer.svg)?;
+        // (what the object holds is recoloured as the object is)
+        let recolour = |s: &mut solid::Solid, t: Option<[f32; 3]>| {
+            if let Some(t) = t {
+                // (the parts keep how much lighter or darker than the object they are)
+                let lum = |c: [f32; 3]| (c[0] + c[1] + c[2]) / 3.0;
+                let base = lum(s.colour).max(0.05);
+                for part in &mut s.parts {
+                    let k = lum(part.colour) / base;
+                    part.colour = if k >= 1.0 { let w = ((k - 1.0) / k).min(1.0); t.map(|v| v + (1.0 - v) * w) } else { t.map(|v| v * k) };
+                }
+                s.colour = t;
+            } else {
+                let grey = |c: [f32; 3]| [(c[0] + c[1] + c[2]) / 3.0; 3];
+                s.colour = grey(s.colour);
+                for part in &mut s.parts {
+                    part.colour = grey(part.colour);
+                }
+            }
+        };
+        if app.is_tinted() || app.is_clear() {
+            let t = app.is_tinted().then(|| self.tint_override.unwrap_or_else(|| self.tint()));
+            recolour(&mut s, t);
+            for inner in &mut s.inside {
+                recolour(inner, t);
+            }
+        }
+        let nf = n as f32;
+        let k = p.scale * place.scale;
+        let centre = [nf / 2.0 + p.offset[0] * nf * place.scale + place.off[0], nf / 2.0 + p.offset[1] * nf * place.scale + place.off[1]];
+        let samples = if self.draft { self.draft_samples.min(Renderer::full_samples(n)) } else if self.quick { 1 } else { Renderer::full_samples(n) };
+        // (with the layer's glass on, the shadow is the glass's)
+        let shadow = !p.glass.enabled && self.solid_shadow(p) > 0.0;
+        Some((s, solid::View { centre, unit: nf * k * 0.43, samples, plate: [nf * PLATE_MARGIN, nf * (1.0 - PLATE_MARGIN)], card: !self.cpu && !cfg!(test), shadow }))
+    }
+
+    /// How dark the shadow a 3D object casts itself is (the glass tuning's shadow is for flat layers: an object's own only
+    /// follows it a little).
+    fn solid_shadow(&self, p: &Props) -> f32 {
+        if self.flat { 0.0 } else { (0.25 + 0.25 * self.tune.shadow.clamp(0.0, 1.0)) * p.opacity }
+    }
+
     /// A layer that is a 3D object (`crate::solid`): traced with what is drawn so far as the ground under it, then put on
     /// with its soft shadow.
     fn draw_solid(&mut self, layer: &Layer, p: &Props, app: Appearance, accum: &mut Buf, place: Place, mask: Option<&[f32]>) {
         use crate::solid;
-        let Some(mut s) = solid::Solid::from_svg(&layer.svg) else { return };
-        if app.is_tinted() {
-            let t = self.tint_override.unwrap_or_else(|| self.tint());
-            // (the parts keep how much lighter or darker than the object they are)
-            let lum = |c: [f32; 3]| (c[0] + c[1] + c[2]) / 3.0;
-            let base = lum(s.colour).max(0.05);
-            for part in &mut s.parts {
-                let k = lum(part.colour) / base;
-                part.colour = if k >= 1.0 { let w = ((k - 1.0) / k).min(1.0); t.map(|v| v + (1.0 - v) * w) } else { t.map(|v| v * k) };
-            }
-            s.colour = t;
-        } else if app.is_clear() {
-            let grey = |c: [f32; 3]| [(c[0] + c[1] + c[2]) / 3.0; 3];
-            s.colour = grey(s.colour);
-            for part in &mut s.parts {
-                part.colour = grey(part.colour);
-            }
-        }
         let n = accum.n;
-        let nf = n as f32;
-        let k = p.scale * place.scale;
-        let centre = [nf / 2.0 + p.offset[0] * nf * place.scale + place.off[0], nf / 2.0 + p.offset[1] * nf * place.scale + place.off[1]];
-        let samples = if self.draft { 0 } else if n <= 128 { 3 } else { 2 };
-        let view = solid::View { centre, unit: nf * k * 0.43, samples, plate: [nf * PLATE_MARGIN, nf * (1.0 - PLATE_MARGIN)] };
+        let Some((s, view)) = self.solid_of(layer, p, app, n, place) else { return };
         let ground = solid::Image { n, pixels: (0..n * n).map(|i| [accum.c[0][i], accum.c[1][i], accum.c[2][i], accum.c[3][i]]).collect() };
+        let ground_key = hash_of(&[&|h| ground.pixels.iter().for_each(|p| p.map(f32::to_bits).hash(h))]);
         // (the same object on the same ground is the same picture: the editor draws the icon again for every change)
         let key = hash_of(&[
             &|h| layer.svg.hash(h),
-            &|h| (s.colour.map(f32::to_bits), centre.map(f32::to_bits), view.unit.to_bits(), samples).hash(h),
-            &|h| ground.pixels.iter().for_each(|p| p.map(f32::to_bits).hash(h)),
+            &|h| (s.colour.map(f32::to_bits), view.centre.map(f32::to_bits), view.unit.to_bits(), view.samples, view.shadow).hash(h),
+            &|h| ground_key.hash(h),
         ]);
         static KEPT: std::sync::Mutex<Vec<(u64, Arc<solid::Shot>)>> = std::sync::Mutex::new(Vec::new());
         let kept = KEPT.lock().unwrap().iter().find(|k| k.0 == key).map(|k| k.1.clone());
         let shot = kept.unwrap_or_else(|| {
-            let shot = Arc::new(solid::render(&s, &solid::Ground::new(&ground), &view));
+            // (the ground is kept too: while an object is turned it stays the same, and its blurred copy is slow to make)
+            static GROUNDS: std::sync::Mutex<Vec<(u64, Arc<solid::Ground>)>> = std::sync::Mutex::new(Vec::new());
+            let kept_ground = GROUNDS.lock().unwrap().iter().find(|g| g.0 == ground_key).map(|g| g.1.clone());
+            let ground = kept_ground.unwrap_or_else(|| {
+                let g = Arc::new(solid::Ground::new(&ground));
+                let mut all = GROUNDS.lock().unwrap();
+                if all.len() >= 4 {
+                    all.remove(0);
+                }
+                all.push((ground_key, g.clone()));
+                g
+            });
+            let shot = Arc::new(solid::render(&s, &ground, &view));
             let mut all = KEPT.lock().unwrap();
             if all.len() >= 24 {
                 all.remove(0);
             }
-            all.push((key, shot.clone()));
+            // (one given up half done is not kept)
+            if !shot.cut {
+                all.push((key, shot.clone()));
+            }
             shot
         });
         let out = &shot.image;
@@ -1334,8 +1577,7 @@ impl Renderer {
             return;
         }
         // the shadow it casts on what is under it (traced: soft away from the object, dark where it touches)
-        // (the glass tuning's shadow is for flat layers: an object's own shadow only follows it a little)
-        let strength = if self.flat { 0.0 } else { 0.25 + 0.25 * self.tune.shadow.clamp(0.0, 1.0) } * p.opacity;
+        let strength = if view.shadow { self.solid_shadow(p) } else { 0.0 };
         for (i, sh) in shot.shadow.iter().enumerate() {
             if sh[0] >= 0.999 && sh[1] >= 0.999 && sh[2] >= 0.999 {
                 continue;
@@ -1599,6 +1841,25 @@ pub fn set_tint(c: [f32; 3]) {
 /// (what a document holds as its margin is not used).
 pub const PLATE_MARGIN: f32 = 0.04;
 
+/// Wait (at most `limit`) until the card can draw icons with 3D objects in them, whose kernels its driver compiles for some
+/// seconds the first time; false: there is no such card, or not in time. For measuring and comparing.
+pub fn wait_for_card(limit: std::time::Duration) -> bool {
+    let since = std::time::Instant::now();
+    let Some(d) = gpu::tracer() else { return false };
+    while !crate::solid::ready_on(d) {
+        if since.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+/// The card the icons are drawn on, for the 3D tracer (None: the processor draws them).
+pub(crate) fn tracer() -> Option<&'static biformis::Device> {
+    gpu::tracer()
+}
+
 pub fn plate_fit() -> f32 {
     1.0 - 2.0 * PLATE_MARGIN
 }
@@ -1855,8 +2116,8 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
         }
     }
     if glass && g.refraction > 0.0 && !slope.is_empty() && !behind_empty {
-        let behind = accum.clone();
         let bend = nf * 0.11 * g.refraction;
+        let behind = accum.clone();
         for y in bb.y0..bb.y1 {
             for x in bb.x0..bb.x1 {
                 let i = y * n + x;
@@ -1872,7 +2133,9 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
                 let (nx, ny) = (-nrm_x[i], -nrm_y[i]);
                 // (each colour is read only from its own plane)
                 let at = |k: usize, f: f32| behind.sample_plane(k, x as f32 + nx * bend * k2 * f, y as f32 + ny * bend * k2 * f);
-                let v = [at(0, 1.0 + 0.1 * tune.dispersion), at(1, 1.0), at(2, 1.0 - 0.1 * tune.dispersion), at(3, 1.0)];
+                // (a fringe asked for splits what is behind much more)
+                let split = 0.1 * tune.dispersion * (1.0 + 6.0 * g.fringe);
+                let v = [at(0, 1.0 + split), at(1, 1.0), at(2, 1.0 - split), at(3, 1.0)];
                 for k in 0..4 {
                     accum.c[k][i] = mix(accum.c[k][i], v[k], w);
                 }
@@ -1882,8 +2145,8 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
 
     // the glass bends its own picture at the edges too, so the bending shows even when nothing is let through
     if glass && g.refraction > 0.0 && !slope.is_empty() {
-        let own = layer.clone();
         let bend = nf * 0.05 * g.refraction * tune.inner_bend;
+        let own = layer.clone();
         for y in bb.y0..bb.y1 {
             for x in bb.x0..bb.x1 {
                 let i = y * n + x;
@@ -1971,7 +2234,7 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
         blur_grow(&mut near, n, 10.0 * unit.max(0.25), bb, room);
         // the fine line on the edge from the shape blurred a little, so that it is smooth along a curve (antialiased)
         let mut line = alpha.clone();
-        blur_grow(&mut line, n, ((1.6 + (0.55 - 1.6) * sharp01) * unit * tune.edge_width).max(0.6), bb, room);
+        let line_reach = blur_grow(&mut line, n, ((1.6 + (0.55 - 1.6) * sharp01) * unit * tune.edge_width).max(0.6), bb, room);
         for i in (bb.y0..bb.y1).flat_map(|y| y * n + bb.x0..y * n + bb.x1) {
             let a = alpha[i];
             if a <= 0.0 {
@@ -2015,6 +2278,53 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
                 let lit = if da > 1e-4 && deepen > 1.0 { da * (lit / da).clamp(0.0, 1.0).powf(deepen) } else { lit };
                 let lit = (lit - da * dark).clamp(0.0, da);
                 accum.c[k][i] = mix(c0, lit, a.min(1.0));
+            }
+        }
+        // the exterior light (Icon Composer's "Exterior" specular): the same edge line again on the outer side of the edge,
+        // on what lies under the glass, so the edge is lit on both its sides
+        if g.exterior > 0.0 {
+            for i in (line_reach.y0..line_reach.y1).flat_map(|y| y * n + line_reach.x0..y * n + line_reach.x1) {
+                let a = alpha[i].min(1.0);
+                let da = accum.c[3][i];
+                if a >= 1.0 || da <= 0.0 || line[i] <= 0.0 {
+                    continue;
+                }
+                // (the blurred shape is 0.5 on the edge and falls outwards: a thin band just outside it)
+                let band = ((2.0 * line[i]).clamp(0.0, 1.0) * (1.0 - a)).powf(1.5);
+                let nd = nrm_x[i] * lx + nrm_y[i] * ly;
+                let spec = nd.max(0.0).powf(1.6) + (-nd).max(0.0).powf(2.4) * 0.65;
+                let light = (band * (0.15 + 0.55 * spec) * (0.55 + 1.3 * sharp01) * tune.edge_line * rim * g.exterior * 1.3).min(1.0);
+                for k in 0..3 {
+                    let c = accum.c[k][i];
+                    accum.c[k][i] = (c + (da - c) * light).clamp(0.0, da);
+                }
+            }
+        }
+    }
+
+    // the coloured fringe of a lens: along the edge the light splits, warm on the outer side of the edge and cool on its
+    // inner side, stronger where the edge faces the light
+    if glass && g.fringe > 0.0 {
+        let (lx, ly) = tune.light_dir();
+        let mut soft = alpha.clone();
+        let reach = blur_grow(&mut soft, n, (1.1 * unit).max(0.6), bb, room);
+        let normals = !nrm_x.is_empty();
+        let (warm, cool) = ([1.0f32, 0.32, 0.18], [0.22f32, 0.5, 1.0]);
+        for i in (reach.y0..reach.y1).flat_map(|y| y * n + reach.x0..y * n + reach.x1) {
+            let (v, da) = (soft[i], accum.c[3][i]);
+            if v <= 0.02 || v >= 0.98 || da <= 0.0 {
+                continue;
+            }
+            // (0.5 is the edge: the warm band lies outside it, the cool one inside)
+            let out = smooth((v - 0.08) / 0.3) * (1.0 - smooth((v - 0.42) / 0.16));
+            let inn = smooth((v - 0.5) / 0.14) * (1.0 - smooth((v - 0.72) / 0.22));
+            let facing = if normals { 0.55 + 0.45 * (nrm_x[i] * lx + nrm_y[i] * ly).max(0.0) } else { 0.8 };
+            let w_out = (out * g.fringe * facing * 0.65 * p.opacity).min(0.9);
+            let w_in = (inn * g.fringe * facing * 0.45 * p.opacity).min(0.9);
+            for k in 0..3 {
+                let c = accum.c[k][i];
+                let c = mix(c, da * warm[k], w_out);
+                accum.c[k][i] = mix(c, da * cool[k], w_in);
             }
         }
     }
@@ -2125,7 +2435,114 @@ fn write_index(out: &std::path::Path, source: &str) -> Result<(), String> {
     let dirs = each().map(|(c, s)| format!("{s}x{s}/{}", c.dir())).collect::<Vec<_>>().join(",");
     let sections: String = each().map(|(c, s)| format!("[{s}x{s}/{}]\nContext={}\nSize={s}\nType=Fixed\n\n", c.dir(), c.theme_context())).collect();
     let index = format!("[Icon Theme]\nName={name}\nComment=Application icons made with Memrium Icons\nInherits={source},hicolor\n\nDirectories={dirs}\n\n{sections}");
-    std::fs::write(out.join("index.theme"), index).map_err(|e| e.to_string())
+    let path = out.join("index.theme");
+    if std::fs::read(&path).is_ok_and(|have| have == index.as_bytes()) {
+        return Ok(());
+    }
+    put_file(&path, index.as_bytes())
+}
+
+/// The end of the name of a file that is still being written (left behind only by a program that was killed: `prune` clears
+/// them away).
+const PART: &str = ".part";
+
+/// A name beside `path` for what will take its place, this thread's alone.
+fn part_of(path: &std::path::Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+    path.with_file_name(format!(".{name}.{}-{}{PART}", std::process::id(), NEXT.fetch_add(1, Relaxed)))
+}
+
+/// Put what is at `part` in the place of `path` in one step: a program that reads the theme meanwhile sees the old one or
+/// the new one, never a half or nothing.
+fn swap_in(part: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    std::fs::rename(part, path).map_err(|e| {
+        let _ = std::fs::remove_file(part);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Write a file of a theme in one step (see `swap_in`). A link of that name is replaced, not written through.
+fn put_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let part = part_of(path);
+    std::fs::write(&part, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}: {e}", path.display())
+    })?;
+    swap_in(&part, path)
+}
+
+/// The right to write into the themes, held by one build at a time, whatever program it runs in (the editor, the shell
+/// drawing the tinted looks in a new accent): let go when dropped, or when the program ends.
+struct ThemeLock(#[allow(dead_code)] std::fs::File);
+
+/// Wait for the right to write into the themes next to `out`; an error when `cancel` says so first.
+fn lock_themes(out: &std::path::Path, cancel: &dyn Fn() -> bool) -> Result<ThemeLock, String> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let path = out.join(".lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    loop {
+        // SAFETY: the descriptor is the open file's
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(ThemeLock(file));
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => {}
+            // (a file system without locks: go on without)
+            _ => return Ok(ThemeLock(file)),
+        }
+        if cancel() {
+            return Err("cancelled".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
+/// What a build did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Built {
+    /// the pictures drawn now, and those that were there already, drawn from the very same
+    pub drawn: usize,
+    pub kept: usize,
+    /// links made or turned, and files of icons that are gone removed
+    pub links: usize,
+    pub removed: usize,
+    /// the icons that could not be drawn, and why: their old pictures stay
+    pub failed: Vec<(String, String)>,
+}
+
+impl Built {
+    pub fn pictures(&self) -> usize {
+        self.drawn + self.kept
+    }
+
+    /// Whether anything in the themes is not as it was.
+    pub fn changed(&self) -> bool {
+        self.drawn + self.links + self.removed > 0
+    }
+
+    fn add(&mut self, o: Built) {
+        self.drawn += o.drawn;
+        self.kept += o.kept;
+        self.links += o.links;
+        self.removed += o.removed;
+        self.failed.extend(o.failed);
+    }
+}
+
+/// Tell the programs that the themes changed: the shell by the marker, and the others (GTK, Qt) by the time of each theme's
+/// own folder, which is all that they look at (the icon theme specification).
+fn announce() {
+    let now = std::time::SystemTime::now();
+    for dir in theme_dirs().into_iter().flat_map(|d| [live_dir(&d), d]) {
+        if let Ok(f) = std::fs::File::open(&dir) {
+            let _ = f.set_modified(now);
+        }
+    }
+    touch_marker();
 }
 
 /// The end of the name of the theme that holds the clear looks without their plate (`Memrium-Icons-Clear-Light-Live`): the
@@ -2142,17 +2559,6 @@ pub fn is_live_look(look: Appearance) -> bool {
 fn live_dir(look_out: &std::path::Path) -> std::path::PathBuf {
     let name = look_out.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
     look_out.with_file_name(format!("{name}{LIVE_SUFFIX}"))
-}
-
-/// Write the live (plateless) pictures of `doc` in `look` next to the look's theme `look_out`.
-fn write_live(renderer: &mut Renderer, doc: &IconDoc, look: Appearance, look_out: &std::path::Path) -> Result<usize, String> {
-    let out = live_dir(look_out);
-    let inherits = look_out.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
-    prepare(&out, &inherits)?;
-    renderer.bare = true;
-    let written = write_look(renderer, doc, look, &out);
-    renderer.bare = false;
-    written
 }
 
 /// How the shell draws the plate of a live icon of `size` px: the side of the plate and its corner radius, negative for the
@@ -2177,30 +2583,118 @@ fn squircle_radius(k: f32, half: f32) -> f32 {
     ((1.0 - diag) / (1.0 - 0.5f32.powf(1.0 / 3.0)) * half).clamp(0.05 * half, half)
 }
 
-/// One icon drawn in a look, written into the theme folder `out` in every size of the theme. Each size is drawn on its own
-/// pixels (a smaller copy shrunk from a big picture is soft: its edges fall between the pixels).
-fn write_look(renderer: &mut Renderer, doc: &IconDoc, look: Appearance, out: &std::path::Path) -> Result<usize, String> {
-    let by_icon = out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(ICON_TINT_SUFFIX));
-    if by_icon {
-        renderer.tint_override = Some(renderer.icon_colour(doc));
-    }
-    let result = write_sizes(renderer, doc, look, out);
-    renderer.tint_override = None;
-    result
+/// One look of an icon to be written into the folder of a theme; `bare`: without its plate, for the live version.
+struct Page {
+    look: Appearance,
+    bare: bool,
+    out: std::path::PathBuf,
 }
 
-fn write_sizes(renderer: &mut Renderer, doc: &IconDoc, look: Appearance, out: &std::path::Path) -> Result<usize, String> {
-    let mut written = 0;
-    for &s in renderer.sizes.unwrap_or(&THEME_SIZES) {
-        let path = out.join(format!("{s}x{s}/{}/{}.png", doc.context.dir(), doc.name));
-        // (an icon that was another name for one of the others is a link: written to, it would change the one it points to)
-        if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-            let _ = std::fs::remove_file(&path);
-        }
-        renderer.render(doc, look, s).save(path).map_err(|e| e.to_string())?;
-        written += 1;
+/// The pages of a look whose theme is `look_out`: its own, and its live version's (which stands next to it).
+fn pages_of(look: Appearance, look_out: &std::path::Path) -> Vec<Page> {
+    let mut pages = vec![Page { look, bare: false, out: look_out.to_path_buf() }];
+    if is_live_look(look) {
+        pages.push(Page { look, bare: true, out: live_dir(look_out) });
     }
-    Ok(written)
+    pages
+}
+
+/// One icon drawn in the looks `pages`, written into their theme folders in every size of the theme. Each size is drawn on
+/// its own pixels (a smaller copy shrunk from a big picture is soft: its edges fall between the pixels). A picture that is
+/// there already, drawn from the very same, is left as it is.
+fn write_pages(renderer: &mut Renderer, doc: &IconDoc, pages: &[Page]) -> Result<Built, String> {
+    let plain = {
+        let mut d = doc.clone();
+        d.name.clear();
+        crate::icondoc::encode(&d)
+    };
+    let own = hash_of(&[&|h| plain.hash(h), &|h| code_mark().hash(h), &|h| format!("{:?}", renderer.tune).hash(h), &|h| (renderer.flat, SHARP_TINT.load(std::sync::atomic::Ordering::Relaxed)).hash(h)]);
+    let accent = renderer.tint();
+    let (mut wants, mut to, mut built) = (Vec::new(), Vec::new(), Built::default());
+    for page in pages {
+        let by_icon = page.out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(ICON_TINT_SUFFIX));
+        let tint = by_icon.then(|| renderer.icon_colour(doc));
+        // (the accent is in the pictures of the tinted looks only, and of a look drawn from one of them)
+        let accent = (page.look.is_tinted() || doc.source(page.look).0.is_tinted()).then_some(tint.unwrap_or(accent));
+        for &n in renderer.sizes.unwrap_or(&THEME_SIZES) {
+            let path = page.out.join(format!("{n}x{n}/{}/{}.png", doc.context.dir(), doc.name));
+            let mark = hash_of(&[&|h| own.hash(h), &|h| (page.look.label(), page.bare, n, accent.map(|c| c.map(f32::to_bits))).hash(h)]);
+            // (an icon that was another name for one of the others is a link: its mark is that one's)
+            if !renderer.redraw && !path.is_symlink() && marked(&path) == Some(mark) {
+                built.kept += 1;
+                continue;
+            }
+            wants.push(Want { look: page.look, bare: page.bare, n, tint });
+            to.push((path, mark));
+        }
+    }
+    for (img, (path, mark)) in renderer.render_many(doc, &wants).into_iter().zip(to) {
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        put_mark(&mut png, mark);
+        put_file(&path, &png)?;
+        built.drawn += 1;
+    }
+    Ok(built)
+}
+
+/// What the pictures of a theme are drawn by: a hash of the renderer's own source, so that a renderer that was changed
+/// draws them all again.
+fn code_mark() -> u64 {
+    static MARK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARK.get_or_init(|| {
+        let code = [
+            include_str!("iconrender.rs"),
+            include_str!("iconrender/gpu.rs"),
+            include_str!("iconrender/glass.wgsl"),
+            include_str!("icondoc.rs"),
+            include_str!("svgedit.rs"),
+            include_str!("solid/mod.rs"),
+            include_str!("solid/mesh.rs"),
+            include_str!("solid/trace.rs"),
+            include_str!("solid/kernel.rs"),
+        ];
+        hash_of(&[&|h| code.hash(h)])
+    })
+}
+
+/// The name of the PNG text field that keeps the mark of what a picture was drawn from.
+const MARK_KEY: &[u8] = b"memrium-mark\0";
+/// The field as it lies in the file (length, type, name, 16 hex digits, checksum), and the end of a PNG after it.
+const MARK_LEN: usize = 12 + MARK_KEY.len() + 16;
+const PNG_END: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+
+fn mark_field(mark: u64) -> Vec<u8> {
+    let mut f = Vec::with_capacity(MARK_LEN);
+    f.extend_from_slice(&((MARK_KEY.len() + 16) as u32).to_be_bytes());
+    f.extend_from_slice(b"tEXt");
+    f.extend_from_slice(MARK_KEY);
+    f.extend_from_slice(format!("{mark:016x}").as_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&f[4..]);
+    f.extend_from_slice(&crc.sum().to_be_bytes());
+    f
+}
+
+/// Put `mark` into a finished PNG as its last field: a file cut short while it was written has none.
+fn put_mark(png: &mut Vec<u8>, mark: u64) {
+    if png.ends_with(&PNG_END) {
+        png.truncate(png.len() - PNG_END.len());
+        png.extend_from_slice(&mark_field(mark));
+        png.extend_from_slice(&PNG_END);
+    }
+}
+
+/// The mark of the PNG at `path`, if it is whole and has one.
+fn marked(path: &std::path::Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::End(-((MARK_LEN + PNG_END.len()) as i64))).ok()?;
+    let mut end = [0u8; MARK_LEN + PNG_END.len()];
+    f.read_exact(&mut end).ok()?;
+    let digits = end.get(8 + MARK_KEY.len()..8 + MARK_KEY.len() + 16)?;
+    let mark = u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+    (end[..MARK_LEN] == mark_field(mark)[..] && end[MARK_LEN..] == PNG_END).then_some(mark)
 }
 
 /// The documents to draw, and the icons that are only another name for one of those (a document that is the same as an
@@ -2226,19 +2720,24 @@ fn split_aliases(docs: &[IconDoc]) -> (Vec<IconDoc>, Vec<Alias>) {
 }
 
 /// Make each alias a link, in the theme folder `dir`, to the picture it is another name for (the same folder, so the link is
-/// the bare file name and the theme can be moved).
-fn link_aliases(aliases: &[Alias], dir: &std::path::Path) {
+/// the bare file name and the theme can be moved). One that is right already is left alone. Returns how many were made.
+fn link_aliases(aliases: &[Alias], dir: &std::path::Path) -> usize {
+    let mut made = 0;
     for &size in &THEME_SIZES {
         for (alias, of, context) in aliases {
             let link = dir.join(format!("{size}x{size}/{}/{alias}.png", context.dir()));
-            if link.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&link);
+            let to = format!("{of}.png");
+            if std::fs::read_link(&link).is_ok_and(|have| have.as_os_str() == to.as_str()) {
+                continue;
             }
-            if let Err(e) = std::os::unix::fs::symlink(format!("{of}.png"), &link) {
-                eprintln!("[icons] linking {alias}: {e}");
+            let part = part_of(&link);
+            match std::os::unix::fs::symlink(&to, &part).map_err(|e| e.to_string()).and_then(|()| swap_in(&part, &link)) {
+                Ok(()) => made += 1,
+                Err(e) => eprintln!("[icons] linking {alias}: {e}"),
             }
         }
     }
+    made
 }
 
 /// An icon that is another name for a picture of the theme: (its name, the name of that picture, the folder of both).
@@ -2293,35 +2792,43 @@ fn prepare(out: &std::path::Path, source: &str) -> Result<(), String> {
 }
 
 /// Do `work` for every document on all the cores but one, each thread with a renderer of its own (on the processor only
-/// when `cpu`, in the sizes `sizes` only when some are given), and add up what it returns. `cancel` and `progress` are called
+/// when `cpu`, in the sizes `sizes` only when some are given), and add up what it returns. A document the renderer trips over
+/// is noted and the others go on; an error of `work` (the disk) ends it all. `cancel` and `progress` are called
 /// on this thread only, while the others draw.
-fn for_each_doc(docs: &[IconDoc], tune: GlassTune, cpu: bool, sizes: Option<&'static [u32]>, cancel: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize), work: impl Fn(&mut Renderer, &IconDoc) -> Result<usize, String> + Sync) -> Result<usize, String> {
+fn for_each_doc(docs: &[IconDoc], tune: GlassTune, cpu: bool, sizes: Option<&'static [u32]>, redraw: bool, cancel: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize), work: impl Fn(&mut Renderer, &IconDoc) -> Result<Built, String> + Sync) -> Result<Built, String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, docs.len().max(1));
-    let (next, done, alive, written) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(threads), AtomicUsize::new(0));
+    let (next, done, alive) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(threads));
+    let built = std::sync::Mutex::new(Built::default());
+    // (the 3D objects first: they take the longest by far, and one begun last would be waited for alone)
+    let mut order: Vec<&IconDoc> = docs.iter().collect();
+    order.sort_by_key(|d| !d.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if crate::solid::Solid::is(&l.svg))));
     let stop = AtomicBool::new(false);
     let failed = std::sync::Mutex::new(None::<String>);
     let mut cancelled = false;
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                let mut renderer = Renderer::new();
-                renderer.tune = tune;
-                renderer.cpu = cpu;
-                renderer.share_card = true;
-                renderer.sizes = sizes;
+                let fresh = || Renderer { tune, cpu, sizes, redraw, share_card: true, ..Renderer::new() };
+                let mut renderer = fresh();
                 while !stop.load(Relaxed) {
                     let i = next.fetch_add(1, Relaxed);
-                    let Some(doc) = docs.get(i) else { break };
-                    let worked = work(&mut renderer, doc);
-                    renderer.forget_layers();
-                    match worked {
-                        Ok(n) => {
-                            written.fetch_add(n, Relaxed);
+                    let Some(&doc) = order.get(i) else { break };
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut renderer, doc))) {
+                        Ok(Ok(b)) => {
+                            renderer.forget_layers();
+                            built.lock().unwrap().add(b);
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             failed.lock().unwrap().get_or_insert(e);
                             stop.store(true, Relaxed);
+                        }
+                        Err(why) => {
+                            let why = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "the renderer failed".into());
+                            eprintln!("[icons] {} could not be drawn: {why}", doc.name);
+                            built.lock().unwrap().failed.push((doc.name.clone(), why));
+                            // (whatever it was in the middle of is thrown away with it)
+                            renderer = fresh();
                         }
                     }
                     done.fetch_add(1, Relaxed);
@@ -2351,12 +2858,26 @@ fn for_each_doc(docs: &[IconDoc], tune: GlassTune, cpu: bool, sizes: Option<&'st
     }
     match failed.into_inner().unwrap() {
         Some(e) => Err(e),
-        None => Ok(written.into_inner()),
+        None => {
+            let mut built = built.into_inner().unwrap();
+            built.failed.sort();
+            Ok(built)
+        }
     }
 }
 
 /// Write the pictures of one icon into the themes of all the looks (a quick version of `build_theme`, for the live preview
 /// while editing), and tell the shell.
+/// Make the calling thread (and the threads it starts from now on, which take its priority) the last to get the processor:
+/// work done in the background that must not slow down what is being done by hand.
+pub fn lower_priority() {
+    // (on Linux the "niceness" is the thread's own, and a new thread is given its maker's)
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+    }
+}
+
 pub fn build_one(doc: &IconDoc, tune: GlassTune, source: &str, notify: bool) -> Result<(), String> {
     // the other names of this icon that have no document of their own (none when the drawing they are links to has one:
     // they are that document's)
@@ -2365,8 +2886,9 @@ pub fn build_one(doc: &IconDoc, tune: GlassTune, source: &str, notify: bool) -> 
     let owned = |name: &str| crate::icondoc::doc_path(name).exists();
     let family: Vec<Alias> = if canon != doc.name && owned(canon) { Vec::new() } else { links.family(&doc.name).into_iter().filter(|n| *n != doc.name && !owned(n)).map(|n| (n.to_string(), doc.name.clone(), doc.context)).collect() };
     let family = &family;
+    let _lock = lock_themes(&theme_dir(), &|| false)?;
     // each look on a thread of its own
-    let results: Vec<Result<usize, String>> = std::thread::scope(|s| {
+    let results: Vec<Result<Built, String>> = std::thread::scope(|s| {
         let jobs: Vec<_> = THEME_LOOKS
             .iter()
             .map(|&(look, suffix)| {
@@ -2376,15 +2898,15 @@ pub fn build_one(doc: &IconDoc, tune: GlassTune, source: &str, notify: bool) -> 
                     renderer.share_card = true;
                     let out = look_dir(&theme_dir(), suffix);
                     prepare(&out, source)?;
-                    let mut written = write_look(&mut renderer, doc, look, &out)?;
                     if is_live_look(look) {
-                        written += write_live(&mut renderer, doc, look, &out)?;
+                        prepare(&live_dir(&out), &out.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()))?;
                     }
-                    link_aliases(family, &out);
+                    let mut built = write_pages(&mut renderer, doc, &pages_of(look, &out))?;
+                    built.links += link_aliases(family, &out);
                     if is_live_look(look) {
-                        link_aliases(family, &live_dir(&out));
+                        built.links += link_aliases(family, &live_dir(&out));
                     }
-                    Ok(written)
+                    Ok(built)
                 })
             })
             .collect();
@@ -2393,16 +2915,19 @@ pub fn build_one(doc: &IconDoc, tune: GlassTune, source: &str, notify: bool) -> 
     for r in results {
         r?;
     }
+    // (asked for after the last of several icons: any of them may be the one that changed)
     if notify {
-        touch_marker();
+        announce();
     }
     Ok(())
 }
 
 /// Write the icon themes: for each look a theme with a PNG of every size for each document, named after the icon it
 /// replaces. `out` is the theme of the default look; the others are next to it. The themes inherit `source`, so every icon
-/// without a document comes from there. Returns the number of pictures.
-pub fn build_theme(docs: &[IconDoc], source: &str, out: &std::path::Path, cancel: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Result<usize, String> {
+/// without a document comes from there. What is there already and drawn from the very same stays, so a build that was cancelled
+/// goes on where it stopped; `redraw` draws everything anew (after the system's fonts changed, which nothing here can see).
+pub fn build_theme(docs: &[IconDoc], source: &str, out: &std::path::Path, redraw: bool, cancel: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Result<Built, String> {
+    let _lock = lock_themes(out, cancel)?;
     for (_, suffix) in THEME_LOOKS {
         prepare(&look_dir(out, suffix), source)?;
     }
@@ -2414,20 +2939,14 @@ pub fn build_theme(docs: &[IconDoc], source: &str, out: &std::path::Path, cancel
     }
     let (unique, copies) = split_aliases(docs);
     let aliases = family_aliases(docs, &copies, &|c| pack_links(source, c));
-    let written = for_each_doc(&unique, GlassTune::load(), false, None, cancel, progress, |renderer, doc| {
-        let mut written = 0;
-        for (look, suffix) in THEME_LOOKS {
-            written += write_look(renderer, doc, look, &look_dir(out, suffix))?;
-            if is_live_look(look) {
-                written += write_live(renderer, doc, look, &look_dir(out, suffix))?;
-            }
-        }
-        Ok(written)
+    let pages: Vec<Page> = THEME_LOOKS.iter().flat_map(|&(look, suffix)| pages_of(look, &look_dir(out, suffix))).collect();
+    let mut built = for_each_doc(&unique, GlassTune::load(), false, None, redraw, cancel, progress, |renderer, doc| {
+        write_pages(renderer, doc, &pages)
     })?;
     for (look, suffix) in THEME_LOOKS {
-        link_aliases(&aliases, &look_dir(out, suffix));
+        built.links += link_aliases(&aliases, &look_dir(out, suffix));
         if is_live_look(look) {
-            link_aliases(&aliases, &live_dir(&look_dir(out, suffix)));
+            built.links += link_aliases(&aliases, &live_dir(&look_dir(out, suffix)));
         }
         write_index(&look_dir(out, suffix), source)?;
         if is_live_look(look) {
@@ -2435,10 +2954,12 @@ pub fn build_theme(docs: &[IconDoc], source: &str, out: &std::path::Path, cancel
             write_index(&live_dir(&base), &base.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()))?;
         }
     }
-    prune(out, docs, &aliases);
+    built.removed = prune(out, docs, &aliases);
     stamp_tint(out, tint());
-    touch_marker();
-    Ok(written)
+    if built.changed() {
+        announce();
+    }
+    Ok(built)
 }
 
 /// The file in the theme of a tinted look that keeps the accent its pictures were drawn in.
@@ -2530,17 +3051,20 @@ pub fn set_clear(style: ClearStyle) {
         let all = saved_docs();
         let (docs, copies) = split_aliases(&all);
         let aliases = family_aliases(&all, &copies, &|c| pack_links(SOURCE, c));
+        let pages: Vec<Page> = THEME_LOOKS.iter().filter(|(look, _)| is_live_look(*look)).flat_map(|&(look, suffix)| pages_of(look, &look_dir(&out, suffix))).collect();
+        let _lock = match lock_themes(&out, &cancel) {
+            Ok(lock) => lock,
+            Err(_) if cancel() => return,
+            Err(e) => return eprintln!("[icons] redrawing the clear looks: {e}"),
+        };
+        for page in pages.iter().filter(|p| p.bare) {
+            if let Err(e) = prepare(&page.out, &page.out.file_name().map_or(String::new(), |n| n.to_string_lossy().trim_end_matches(LIVE_SUFFIX).to_string())) {
+                return eprintln!("[icons] redrawing the clear looks: {e}");
+            }
+        }
         for sizes in theme_size_steps() {
-            let done = for_each_doc(&docs, GlassTune::load(), true, Some(sizes), &cancel, &|_, _| {}, |renderer, doc| {
-                let mut written = 0;
-                for (look, suffix) in THEME_LOOKS {
-                    if is_live_look(look) {
-                        let dir = look_dir(&out, suffix);
-                        written += write_look(renderer, doc, look, &dir)?;
-                        written += write_live(renderer, doc, look, &dir)?;
-                    }
-                }
-                Ok(written)
+            let done = for_each_doc(&docs, GlassTune::load(), true, Some(sizes), false, &cancel, &|_, _| {}, |renderer, doc| {
+                write_pages(renderer, doc, &pages)
             });
             match done {
                 Ok(_) if !cancel() => {
@@ -2549,7 +3073,7 @@ pub fn set_clear(style: ClearStyle) {
                         link_aliases(&aliases, &look_dir(&out, suffix));
                         link_aliases(&aliases, &live_dir(&look_dir(&out, suffix)));
                     }
-                    touch_marker()
+                    announce()
                 }
                 Ok(_) => return,
                 Err(e) => return eprintln!("[icons] redrawing the clear looks: {e}"),
@@ -2562,6 +3086,7 @@ pub fn set_clear(style: ClearStyle) {
 fn retint(accent: [f32; 3], cancel: &dyn Fn() -> bool) -> Result<(), String> {
     set_tint(accent);
     let out = theme_dir();
+    let _lock = lock_themes(&out, cancel)?;
     let all = saved_docs();
     let (docs, copies) = split_aliases(&all);
     let aliases = family_aliases(&all, &copies, &|c| pack_links(SOURCE, c));
@@ -2572,16 +3097,11 @@ fn retint(accent: [f32; 3], cancel: &dyn Fn() -> bool) -> Result<(), String> {
     }
     // (the shell runs this: a core is left for it, and the processor draws, so that the shell never holds the dedicated card
     // open and keeps it awake)
+    let pages: Vec<Page> = THEME_LOOKS.iter().filter(|(look, suffix)| follows_accent(*look, suffix)).map(|&(look, suffix)| Page { look, bare: false, out: look_dir(&out, suffix) }).collect();
     let steps = theme_size_steps();
     for (k, sizes) in steps.into_iter().enumerate() {
-        for_each_doc(&docs, GlassTune::load(), true, Some(sizes), cancel, &|_, _| {}, |renderer, doc| {
-            let mut written = 0;
-            for (look, suffix) in THEME_LOOKS {
-                if follows_accent(look, suffix) {
-                    written += write_look(renderer, doc, look, &look_dir(&out, suffix))?;
-                }
-            }
-            Ok(written)
+        for_each_doc(&docs, GlassTune::load(), true, Some(sizes), false, cancel, &|_, _| {}, |renderer, doc| {
+            write_pages(renderer, doc, &pages)
         })?;
         for (look, suffix) in THEME_LOOKS {
             if follows_accent(look, suffix) {
@@ -2590,18 +3110,19 @@ fn retint(accent: [f32; 3], cancel: &dyn Fn() -> bool) -> Result<(), String> {
         }
         // (the last step tells the shell below, once the stamp is written)
         if k + 1 < steps.len() {
-            touch_marker();
+            announce();
         }
     }
     prune(&out, &all, &aliases);
     stamp_tint(&out, accent);
-    touch_marker();
+    announce();
     Ok(())
 }
 
 /// Remove from the themes of every look (and their live versions) the pictures of icons that no longer have a document:
 /// left behind, they would stay in the colours and the accent they were drawn in, instead of the pack's own icon.
-fn prune(out: &std::path::Path, docs: &[IconDoc], aliases: &[Alias]) {
+fn prune(out: &std::path::Path, docs: &[IconDoc], aliases: &[Alias]) -> usize {
+    let mut removed = 0;
     let mut names: std::collections::HashSet<(&str, &str)> = docs.iter().map(|d| (d.context.dir(), d.name.as_str())).collect();
     names.extend(aliases.iter().map(|a| (a.2.dir(), a.0.as_str())));
     for (look, suffix) in THEME_LOOKS {
@@ -2615,13 +3136,17 @@ fn prune(out: &std::path::Path, docs: &[IconDoc], aliases: &[Alias]) {
                 let Ok(rd) = std::fs::read_dir(d.join(format!("{size}x{size}/{}", c.dir()))) else { continue };
                 for e in rd.flatten() {
                     let p = e.path();
-                    if p.extension().is_some_and(|x| x == "png") && p.file_stem().is_some_and(|n| !names.contains(&(c.dir(), n.to_string_lossy().as_ref()))) {
-                        let _ = std::fs::remove_file(&p);
+                    let gone = p.extension().is_some_and(|x| x == "png") && p.file_stem().is_some_and(|n| !names.contains(&(c.dir(), n.to_string_lossy().as_ref())));
+                    // (and what a build that was killed left half written: the lock is held, so nobody is writing it now)
+                    let left = p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(PART));
+                    if (gone || left) && std::fs::remove_file(&p).is_ok() {
+                        removed += gone as usize;
                     }
                 }
             }
         }
     }
+    removed
 }
 
 // ----------------------------------------------------------------------------------------------- turning a layer
@@ -2751,10 +3276,40 @@ mod tests {
         let link = dir.join("64x64/apps/other.png");
         assert_eq!(std::fs::read_link(&link).unwrap(), std::path::PathBuf::from("one.png"));
         assert_eq!(std::fs::read(&link).unwrap(), b"one");
+        // (one that is right already is not touched)
+        assert_eq!(link_aliases(&aliases, &dir), 0);
         let mut r = bare();
-        write_sizes(&mut r, &docs[1], Appearance::Default, &dir).unwrap();
+        let page = [Page { look: Appearance::Default, bare: false, out: dir.clone() }];
+        write_pages(&mut r, &docs[1], &page).unwrap();
         assert_eq!(std::fs::read(dir.join("64x64/apps/one.png")).unwrap(), b"one", "the picture it was a link to is untouched");
         assert!(!link.symlink_metadata().unwrap().file_type().is_symlink(), "and it is a picture of its own now");
+        // one of another icon the renderer trips over does not stop the rest
+        let pages = || [Page { look: Appearance::Default, bare: false, out: dir.clone() }];
+        let built = for_each_doc(&docs, r.tune, true, None, true, &|| false, &|_, _| {}, |r, d| {
+            assert!(d.name != "different", "tripped");
+            write_pages(r, d, &pages())
+        })
+        .unwrap();
+        assert_eq!((built.drawn, built.failed), (2 * THEME_SIZES.len(), vec![("different".to_string(), "tripped".to_string())]));
+        // nothing half written is left, and a second builder waits for the first
+        assert!(std::fs::read_dir(dir.join("64x64/apps")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(PART)));
+        let held = lock_themes(&dir, &|| false).unwrap();
+        assert!(lock_themes(&dir, &|| true).is_err());
+        drop(held);
+        assert!(lock_themes(&dir, &|| true).is_ok());
+        // drawn from the same again it is left alone; from something else, or cut short, it is drawn anew
+        let whole = std::fs::read(&link).unwrap();
+        assert!(marked(&link).is_some() && image::load_from_memory(&whole).is_ok());
+        let when = || std::fs::metadata(&link).unwrap().modified().unwrap();
+        let first = when();
+        write_pages(&mut r, &docs[1], &page).unwrap();
+        assert_eq!(when(), first);
+        std::fs::write(&link, &whole[..whole.len() - 3]).unwrap();
+        write_pages(&mut r, &docs[1], &page).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), whole);
+        r.tune.shadow += 0.5;
+        write_pages(&mut r, &docs[1], &page).unwrap();
+        assert_ne!(marked(&link), Some(u64::from_str_radix(std::str::from_utf8(&whole[whole.len() - 32..whole.len() - 16]).unwrap(), 16).unwrap()));
 
         // the other names the source theme has for a document become links to it, those with a document of their own not
         let theme = dir.join("pack");
@@ -2827,13 +3382,39 @@ mod tests {
     /// The graphics card draws what the processor draws: every part of the glass, a group drawn on its own, every look and
     /// a size of each blur (the one-pass blur up to 512 pixels, the box at a time above). Without a dedicated card there is
     /// nothing to compare.
+    /// The passes over a picture on all the cores (the editor's) give the very same picture as on one: 3D object, glass,
+    /// edge glow and all.
+    #[test]
+    fn all_the_cores_draw_the_same_picture_as_one() {
+        let mut doc = import_svg("t", ICON).unwrap();
+        let ids: Vec<u32> = doc.layers().iter().map(|l| l.id).collect();
+        for id in &ids {
+            let p = &mut doc.find_mut(*id).unwrap().props_mut().default;
+            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: ShadowKind::Chromatic, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0 };
+        }
+        // and a glass jar as a 3D layer (with its own shadow and fringe)
+        if let Some(Kind::Layer(l)) = doc.find_mut(ids[0]).map(|n| &mut n.kind) {
+            let jar = crate::solid::Solid { material: crate::solid::Material::Crystal, fringe: 1.0, ..crate::solid::Solid::default() };
+            l.svg = jar.to_svg();
+        }
+        let mut r = Renderer::new();
+        r.tune.edge_glow = 1.0;
+        let one = r.render(&doc, Appearance::Default, 600);
+        use_all_cores(true);
+        let mut r = Renderer::new();
+        r.tune.edge_glow = 1.0;
+        let all = r.render(&doc, Appearance::Default, 600);
+        use_all_cores(false);
+        assert!(one.as_raw() == all.as_raw(), "the same to the bit");
+    }
+
     #[test]
     fn the_card_draws_what_the_processor_draws() {
         let mut doc = import_svg("t", ICON).unwrap();
         let ids: Vec<u32> = doc.layers().iter().map(|l| l.id).collect();
         for (k, id) in ids.iter().enumerate() {
             let p = &mut doc.find_mut(*id).unwrap().props_mut().default;
-            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: if k == 0 { ShadowKind::Chromatic } else { ShadowKind::Neutral }, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3 };
+            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: if k == 0 { ShadowKind::Chromatic } else { ShadowKind::Neutral }, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0 };
             p.blend = if k == 2 { Blend::Overlay } else { Blend::Normal };
         }
         let group = doc.nodes[1].id;
@@ -2843,8 +3424,16 @@ mod tests {
         let mut card = Renderer { tune: cpu.tune, ..Renderer::new() };
         for look in Appearance::ALL {
             for n in [64, 700] {
-                let Some(b) = gpu::render(&mut card, &doc, look, n) else { return };
-                let a = cpu.render_cpu(&doc, look, n);
+                let mut job = gpu::Job::default();
+                if !gpu::write(&mut card, &mut job, &doc, look, n) {
+                    return;
+                }
+                let b = gpu::run(job, false).unwrap().remove(0);
+                let mut a = cpu.render_cpu(&doc, look, n);
+                // (the card puts the glass edge on as well)
+                if let Some((shape, amount, light)) = cpu.edge(&doc, look) {
+                    edge_glow(&mut a, &cpu.mask(shape, n), amount, light);
+                }
                 let diffs: Vec<u8> = a.as_raw().iter().zip(b.as_raw()).map(|(x, y)| x.abs_diff(*y)).collect();
                 let mean = diffs.iter().map(|&d| d as f64).sum::<f64>() / diffs.len() as f64;
                 let worst = diffs.iter().max().copied().unwrap_or(0);
@@ -3131,6 +3720,15 @@ fn blur_zero(src: &[f32], n: usize, r: usize) -> Vec<f32> {
     a
 }
 
+/// The plate's coverage blurred for the rim of its glass edge, and wider for the bevel.
+type Blurs = Arc<(Vec<f32>, Vec<f32>)>;
+
+fn edge_blurs(shape: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
+    let side = n as f32 * plate_fit();
+    let (r_rim, r_bevel) = (((side * 0.02).round() as usize).max(1), ((side * 0.045).round() as usize).max(2));
+    (blur_zero(shape, n, r_rim), blur_zero(shape, n, r_bevel))
+}
+
 /// The glass edge of the phone's launcher (`android/src/apps.rs`, `glass_edges`) on a finished icon: along the outline
 /// of `shape` (the plate's coverage, n × n) a thin bright rim, strongest on the side turned to the light (`toward`, a
 /// unit vector from the glass to the light) and weaker on the opposite one, and a faint bevel inside it, lighter towards
@@ -3140,9 +3738,26 @@ pub fn edge_glow(img: &mut RgbaImage, shape: &[f32], amount: f32, toward: (f32, 
     if n < 8 || shape.len() != n * n || img.height() as usize != n {
         return;
     }
-    let side = n as f32 * plate_fit();
-    let rim = blur_zero(shape, n, ((side * 0.02).round() as usize).max(1));
-    let bevel = blur_zero(shape, n, ((side * 0.045).round() as usize).max(2));
+    // (the plate is the same picture after picture: its two blurs are kept)
+    static KEPT: std::sync::Mutex<Vec<(u64, Blurs)>> = std::sync::Mutex::new(Vec::new());
+    let key = {
+        let mut h = 0xcbf29ce484222325u64 ^ (n as u64) << 32 ^ plate_fit().to_bits() as u64;
+        for v in shape {
+            h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let kept = KEPT.lock().unwrap().iter().find(|k| k.0 == key).map(|k| k.1.clone());
+    let blurs = kept.unwrap_or_else(|| {
+        let b: Blurs = Arc::new(edge_blurs(shape, n));
+        let mut all = KEPT.lock().unwrap();
+        if all.len() >= 4 {
+            all.remove(0);
+        }
+        all.push((key, b.clone()));
+        b
+    });
+    let (rim, bevel) = (&blurs.0, &blurs.1);
     let (lx, ly) = toward;
     let at = |v: &[f32], x: usize, y: usize| v[y.min(n - 1) * n + x.min(n - 1)];
     let normal = |v: &[f32], x: usize, y: usize| {
@@ -3156,31 +3771,50 @@ pub fn edge_glow(img: &mut RgbaImage, shape: &[f32], amount: f32, toward: (f32, 
         }
     };
     let px = img.as_mut();
-    for y in 0..n {
-        for x in 0..n {
-            let a = shape[y * n + x];
-            if a <= 0.0 {
-                continue;
-            }
-            let edge = ((0.97 - rim[y * n + x]) / 0.42).clamp(0.0, 1.0).powf(1.3);
-            let (nx, ny) = normal(&rim, x, y);
-            let facing = nx * lx + ny * ly;
-            let light = 0.2 + 0.8 * facing.max(0.0).powf(1.2) + 0.6 * (-facing).max(0.0).powf(1.5);
-            let t_rim = (edge * light * 0.8 * amount).min(0.85);
-            let band = ((1.0 - bevel[y * n + x]).clamp(0.0, 1.0) * 1.6).min(1.0);
-            let (bx, by) = normal(&bevel, x, y);
-            let shade = (bx * lx + by * ly) * band * amount;
-            let p = &mut px[(y * n + x) * 4..][..4];
-            for c in 0..3 {
-                let mut v = p[c] as f32;
-                if shade > 0.0 {
-                    v += (255.0 - v) * (shade * 0.22).min(1.0);
-                } else {
-                    v *= (1.0 + shade * 0.18).max(0.0);
+    // (in bands of rows, on all the cores the editor lets it take)
+    let band = n.div_ceil(wide_threads(n * n) * 4).max(1);
+    let paint = |y0: usize, rows: &mut [u8]| {
+        for (dy, line) in rows.chunks_mut(n * 4).enumerate() {
+            let y = y0 + dy;
+            for x in 0..n {
+                let a = shape[y * n + x];
+                if a <= 0.0 {
+                    continue;
                 }
-                v += (255.0 - v) * t_rim;
-                p[c] = v.round().clamp(0.0, 255.0) as u8;
+                // (deep inside the shape there is neither rim nor bevel)
+                if rim[y * n + x] >= 0.97 && bevel[y * n + x] > 0.9999 {
+                    continue;
+                }
+                let edge = ((0.97 - rim[y * n + x]) / 0.42).clamp(0.0, 1.0).powf(1.3);
+                let (nx, ny) = normal(rim, x, y);
+                let facing = nx * lx + ny * ly;
+                let light = 0.2 + 0.8 * facing.max(0.0).powf(1.2) + 0.6 * (-facing).max(0.0).powf(1.5);
+                let t_rim = (edge * light * 0.8 * amount).min(0.85);
+                let band_of = ((1.0 - bevel[y * n + x]).clamp(0.0, 1.0) * 1.6).min(1.0);
+                let (bx, by) = normal(bevel, x, y);
+                let shade = (bx * lx + by * ly) * band_of * amount;
+                let p = &mut line[x * 4..][..4];
+                for c in 0..3 {
+                    let mut v = p[c] as f32;
+                    if shade > 0.0 {
+                        v += (255.0 - v) * (shade * 0.22).min(1.0);
+                    } else {
+                        v *= (1.0 + shade * 0.18).max(0.0);
+                    }
+                    v += (255.0 - v) * t_rim;
+                    p[c] = v.round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
+    };
+    if band >= n {
+        paint(0, px);
+    } else {
+        std::thread::scope(|sc| {
+            for (k, rows) in px.chunks_mut(band * n * 4).enumerate() {
+                let paint = &paint;
+                sc.spawn(move || paint(k * band, rows));
+            }
+        });
     }
 }

@@ -151,25 +151,14 @@ pub fn scan() -> Vec<AppEntry> {
         out.retain(|a| a.id != app.id);
         out.push(app);
     }
-    // the shell's own settings window (handled specially: it is not a process)
-    out.push(AppEntry {
-        id: SETTINGS_ID.into(),
-        name: "Settings".into(),
-        generic_name: "Desktop Settings".into(),
-        exec: String::new(),
-        icon: "preferences-system".into(),
-        keywords: "preferences appearance theme wallpaper layout windows 11 7 mac".into(),
-        terminal: false,
-        wm_class: String::new(),
-        categories: vec!["Settings".into()],
-    });
     out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
 /// The programs of the desktop that ship beside it and have no desktop file: (executable, id, name, kind of program,
 /// icon, search words, categories). Each is listed when its executable is there.
-const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 18] = [
+const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 20] = [
+    ("memrium_settings", SETTINGS_ID, "Settings", "Desktop Settings", "preferences-system", "preferences appearance theme wallpaper layout windows 11 7 mac настройки налаштування", &["Settings"]),
     ("memrium_files", "memrium-files", "Files", "File Manager", "memrium-files", "folder browse explorer finder dolphin documents downloads", &["Utility", "FileManager"]),
     ("memrium_mixer", "memrium-mixer", "Memrium Mixer", "Sound Mixer", "multimedia-volume-control", "sound audio volume mixer patchbay pipewire speakers headphones microphone helvium pavucontrol звук мікшер гучність", &["AudioVideo", "Audio", "Mixer"]),
     ("memrium_calc", "memrium-calc", "Memrium Calculator", "Calculator", "memrium-calc", "calc math sum arithmetic numbers", &["Utility", "Calculator"]),
@@ -187,6 +176,7 @@ const OWN: [(&str, &str, &str, &str, &str, &str, &[&str]); 18] = [
     ("memrium_web", "memrium-web", "Memrium Web", "Web Browser", "memrium-web", "web browser internet http https site page url wpe webkit surf", &["Network", "WebBrowser"]),
     ("memrium_legramium", "memrium-legramium", "Memrium Legramium", "Messenger", "memrium-legramium", "telegram chat messages messenger legramium contacts", &["Network", "InstantMessaging"]),
     ("memrium_myelin", "memrium-myelin", "Memrium Myelin", "Notes", "memrium-myelin", "myelin notes note notebook markdown memo todo checklist list write нотатки нотатка записи", &["Office", "Utility"]),
+    ("memrium_diple", "memrium-diple", "Memrium Diple", "Text Editor", "memrium-diple", "diple text editor edit write notepad plain txt code source kate gedit nano vim notepad++ редактор текст код", &["Utility", "TextEditor", "Development"]),
     ("memrium_maps", "memrium-maps", "Memrium Maps", "Maps", "memrium-maps", "map maps openstreetmap osm 3d buildings navigation location place search street city", &["Utility", "Maps"]),
 ];
 
@@ -247,7 +237,7 @@ fn memrium_term() -> Option<AppEntry> {
 }
 
 /// Write a launcher for `app` into `dir` (the desktop), under a name that is free. None when the entry is not a program
-/// (the shell's own Settings and Files windows have no command).
+/// (an entry without a command).
 pub fn write_shortcut(app: &AppEntry, dir: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     if app.exec.is_empty() {

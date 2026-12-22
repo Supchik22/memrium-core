@@ -23,13 +23,14 @@ zbus = "5"
 wgpu = { version = "25" }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+# one kernel for the processor and the graphics card (the 3D objects' shadows, solid/shadow.rs)
+biformis = { path = "biformis" }
 # the shared thumbnail cache (~/.cache/thumbnails): MD5 file names, text fields in the PNG
 md-5 = "0.10"
 png = "0.17"
 # the first page of a PDF (0.6 is the last that builds on rustc 1.91, see vendor/vello_*)
 hayro = "=0.6.0"
 roxmltree = "0.20"
-ttf-parser = "0.25"
 # archives
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2"] }
 tar = "0.4"

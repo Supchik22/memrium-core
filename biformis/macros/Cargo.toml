@@ -1,0 +1,15 @@
+[package]
+name = "biformis-macros"
+version = "0.1.0"
+edition = "2021"
+description = "The #[biformis::module] attribute: translates the kernels of a module to WGSL and checks them with naga while the crate builds."
+license = "MPL-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits", "visit", "visit-mut"] }
+quote = "1"
+proc-macro2 = "1"
+naga = { version = "25", features = ["wgsl-in"] }

@@ -166,6 +166,17 @@ pub struct Turn {
     pub copied: Option<String>,
 }
 
+/// What an extension shows of a file in Quick Look (what the host let through of it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Looked {
+    pub plugin: String,
+    /// a picture file the host made for this answer: read it, then remove it
+    pub picture: Option<PathBuf>,
+    pub text: Option<Vec<String>>,
+    pub markdown: Option<String>,
+    pub facts: Vec<(String, String)>,
+}
+
 /// How long the assistant may take, seconds.
 pub const PATIENCE: u64 = 240;
 
@@ -186,6 +197,8 @@ pub enum Ask {
     Assist { plugin: String, question: Question, picture: PathBuf, page: Option<PathBuf> },
     /// the person's switch: may this extension's assistant run commands
     AllowCommands { plugin: String, on: bool },
+    /// Quick Look on `path`: the extension that names its kind shows it
+    Look { path: PathBuf, mime: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -200,6 +213,7 @@ pub enum Answer {
     Commands(Vec<Command>),
     Turn(Turn),
     Said(Result<String, String>),
+    Looked(Looked),
     Done,
     /// there is no such extension, or it is switched off
     Absent(String),
@@ -241,4 +255,61 @@ pub fn ask(ask: &Ask) -> Result<Answer, String> {
         }
     }
     Err("the extension host did not start".into())
+}
+
+/// Whether a Quick Look extension that names a kind of file (`types` of its manifest: extensions such as `ics`, MIME
+/// types such as `text/calendar`, or a family such as `audio/*`) names this one.
+pub fn claims(types: &[String], name: &str, mime: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let mime = mime.to_lowercase();
+    types.iter().any(|t| {
+        let t = t.to_lowercase();
+        match t.strip_suffix("/*") {
+            Some(family) => mime.split('/').next() == Some(family),
+            None if t.contains('/') => mime == t,
+            None => !ext.is_empty() && ext == t,
+        }
+    })
+}
+
+/// The kinds of file the installed Quick Look extensions name, read from their manifests without starting the host.
+fn quicklook_kinds() -> Vec<Vec<String>> {
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| crate::fsops::home().join(".local/share"));
+    let Ok(dirs) = std::fs::read_dir(base.join("memrium/plugins")) else { return Vec::new() };
+    dirs.flatten()
+        .filter_map(|d| {
+            let m: toml::Value = std::fs::read_to_string(d.path().join("plugin.toml")).ok()?.parse().ok()?;
+            let list = |key: &str| m.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+            list("extends").iter().any(|e| e == "quicklook").then(|| list("types"))
+        })
+        .collect()
+}
+
+/// What an installed extension shows of the file at `path`, when one names its kind. It blocks (the host may start and
+/// the extension may take a moment): call it off the drawing thread. None: no one names it, or it did not answer.
+pub fn look(path: &std::path::Path, mime: &str) -> Option<Looked> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if !quicklook_kinds().iter().any(|t| claims(t, &name, mime)) {
+        return None;
+    }
+    match ask(&Ask::Look { path: path.to_path_buf(), mime: mime.to_string() }) {
+        Ok(Answer::Looked(l)) => Some(l),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claims;
+
+    #[test]
+    fn a_kind_is_named_by_extension_type_or_family() {
+        let t = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(claims(&t(&["ics"]), "Plan.ICS", "text/calendar"));
+        assert!(claims(&t(&["text/calendar"]), "plan", "text/calendar"));
+        assert!(claims(&t(&["audio/*"]), "a.xyz", "audio/flac"));
+        assert!(!claims(&t(&["audio/*"]), "a.xyz", "video/mp4"));
+        assert!(!claims(&t(&["ics"]), "ics", "text/plain"), "a file called ics has no extension");
+        assert!(!claims(&t(&[]), "a.ics", "text/calendar"));
+    }
 }

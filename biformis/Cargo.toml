@@ -1,0 +1,15 @@
+[package]
+name = "biformis"
+version = "0.1.0"
+edition = "2021"
+description = "Write a kernel once in plain Rust: it runs on the processor's threads and, translated to WGSL at build time, on any graphics card wgpu reaches."
+license = "MPL-2.0"
+
+[dependencies]
+biformis-macros = { path = "macros" }
+wgpu = { version = "25" }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

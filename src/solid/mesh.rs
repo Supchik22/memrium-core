@@ -36,6 +36,8 @@ pub struct Mesh {
     pub normals: Vec<[V; 3]>,
     /// which piece each triangle is of: 0 the object, 1 its first part, and so on (empty: all the object)
     pub part: Vec<u8>,
+    /// drops only: which way the surface under each triangle's drop faces
+    pub under: Vec<V>,
 }
 
 /// Triangles as they are built, before the normals are made.
@@ -79,11 +81,95 @@ impl Soup {
                 unit(sum)
             })
         }).collect();
-        Mesh { corners: self.0, normals, part: Vec::new() }
+        Mesh { corners: self.0, normals, part: Vec::new(), under: Vec::new() }
     }
 }
 
 pub fn build(s: &Solid) -> Mesh {
+    let mut mesh = build_pieces(s);
+    // (moved and made bigger as a whole: the normals stay as they are, the scale being the same every way)
+    let k = if s.scale.is_finite() && s.scale > 0.01 { s.scale } else { 1.0 };
+    // (turned about its middle first, by the same roll, turn and tip as an object is turned in the world)
+    if s.spin != [0.0; 3] {
+        let [t, p, r] = s.spin.map(f32::to_radians);
+        let turn = |v: V| {
+            let v = [v[0] * r.cos() - v[1] * r.sin(), v[0] * r.sin() + v[1] * r.cos(), v[2]];
+            let v = [v[0] * t.cos() + v[2] * t.sin(), v[1], -v[0] * t.sin() + v[2] * t.cos()];
+            [v[0], v[1] * p.cos() - v[2] * p.sin(), v[1] * p.sin() + v[2] * p.cos()]
+        };
+        for t in &mut mesh.corners {
+            *t = t.map(turn);
+        }
+        for n in &mut mesh.normals {
+            *n = n.map(turn);
+        }
+    }
+    if k != 1.0 || s.at != [0.0; 3] {
+        for t in &mut mesh.corners {
+            *t = t.map(|p| add(mul(p, k), s.at));
+        }
+    }
+    mesh
+}
+
+/// The mark of a drop of water in `Mesh::part`.
+pub const WET: u8 = 255;
+
+/// The drops of water on an object: each a low dome a little out of round, closed underneath and sunk into the surface it
+/// lies on. All face outwards.
+pub fn drops(list: &[[f32; 7]]) -> Mesh {
+    let mut mesh = Mesh::default();
+    for d in list {
+        let (at, up, r) = ([d[0], d[1], d[2]], unit([d[3], d[4], d[5]]), d[6]);
+        if !(r > 1e-4) {
+            continue;
+        }
+        let (around, rings) = if r > 0.04 { (18, 6) } else if r > 0.018 { (12, 4) } else { (8, 3) };
+        let side = unit(cross(if up[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, up));
+        let fore = cross(up, side);
+        // (each its own shape, always the same for the same place)
+        let odd = ((d[0] * 91.7 + d[1] * 57.3 + d[2] * 33.1).sin() * 43758.547).fract().abs() * TAU;
+        const STEEP: f32 = 1.02;
+        // a point `out` of the way to the rim and `h` high, and the way the dome faces there
+        let point = |k: usize, out: f32, h: f32| {
+            let a = TAU * (k % around) as f32 / around as f32;
+            let w = r * out * (1.0 + 0.11 * (2.0 * a + odd).sin() + 0.07 * (3.0 * a + odd * 1.7).sin());
+            add(at, add(add(mul(side, w * a.cos()), mul(fore, w * a.sin())), mul(up, h * r)))
+        };
+        let faces = |k: usize, t: f32| {
+            let a = TAU * (k % around) as f32 / around as f32;
+            unit(add(mul(up, t.cos()), mul(add(mul(side, a.cos()), mul(fore, a.sin())), t.sin())))
+        };
+        let mut tri = |c: [V; 3], n: [V; 3]| {
+            mesh.corners.push(c);
+            mesh.normals.push(n);
+            mesh.part.push(WET);
+            mesh.under.push(up);
+        };
+        let dome = |i: usize| {
+            let t = STEEP * i as f32 / rings as f32;
+            (t, t.sin() / STEEP.sin(), (t.cos() - STEEP.cos()) / STEEP.sin())
+        };
+        for i in 0..rings {
+            let ((t0, o0, h0), (t1, o1, h1)) = (dome(i), dome(i + 1));
+            for k in 0..around {
+                let (a, b, c, e) = (point(k, o0, h0), point(k, o1, h1), point(k + 1, o1, h1), point(k + 1, o0, h0));
+                tri([a, b, c], [faces(k, t0), faces(k, t1), faces(k + 1, t1)]);
+                if i > 0 {
+                    tri([a, c, e], [faces(k, t0), faces(k + 1, t1), faces(k + 1, t0)]);
+                }
+            }
+        }
+        // (under the surface: down from the rim to a point)
+        let (low, down) = (point(0, 0.0, -0.45), mul(up, -1.0));
+        for k in 0..around {
+            tri([point(k, 1.0, 0.0), low, point(k + 1, 1.0, 0.0)], [down; 3]);
+        }
+    }
+    mesh
+}
+
+fn build_pieces(s: &Solid) -> Mesh {
     let mut mesh = build_main(s);
     if s.parts.is_empty() {
         return mesh;
@@ -484,7 +570,7 @@ fn surface(field: impl Fn(V) -> f32, n: usize, half: f32) -> Mesh {
         field(a) - field(b)
     }));
     let normals = out.0.iter().map(|t| t.map(slope)).collect();
-    Mesh { corners: out.0, normals, part: Vec::new() }
+    Mesh { corners: out.0, normals, part: Vec::new(), under: Vec::new() }
 }
 
 /// The closed outlines of a drawing (for an extrusion), fitted into -0.9 .. 0.9 with y up; with where their middle is and

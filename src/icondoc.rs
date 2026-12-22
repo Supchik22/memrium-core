@@ -3,7 +3,7 @@
 //! saved in the `.memicon` format, a small binary container of our own:
 //!
 //! ```text
-//!   "MEMICON7"            8 bytes   magic and format version (versions 1 to 6 are still read)
+//!   "MEMICON8"            8 bytes   magic and format version (versions 1 to 7 are still read)
 //!   flags                 1 byte    bit 0: the payload is deflated
 //!   raw length            u32 LE    size of the payload before deflating
 //!   payload               ...       the document, written field by field (see `Writer`)
@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const MAGIC: &[u8; 8] = b"MEMICON7";
+pub const MAGIC: &[u8; 8] = b"MEMICON8";
+const MAGIC_V7: &[u8; 8] = b"MEMICON7";
 const MAGIC_V6: &[u8; 8] = b"MEMICON6";
 const MAGIC_V5: &[u8; 8] = b"MEMICON5";
 const MAGIC_V4: &[u8; 8] = b"MEMICON4";
@@ -306,6 +307,8 @@ pub struct GlassPatch {
     pub bevel_width: Option<f32>,
     pub inner_shadow: Option<f32>,
     pub glow: Option<f32>,
+    pub exterior: Option<f32>,
+    pub fringe: Option<f32>,
 }
 
 impl Patchable for Glass {
@@ -323,6 +326,8 @@ impl Patchable for Glass {
             bevel_width: p.bevel_width.unwrap_or(self.bevel_width),
             inner_shadow: p.inner_shadow.unwrap_or(self.inner_shadow),
             glow: p.glow.unwrap_or(self.glow),
+            exterior: p.exterior.unwrap_or(self.exterior),
+            fringe: p.fringe.unwrap_or(self.fringe),
         }
     }
     fn full(v: &Glass) -> GlassPatch {
@@ -338,6 +343,8 @@ impl Patchable for Glass {
             bevel_width: Some(v.bevel_width),
             inner_shadow: Some(v.inner_shadow),
             glow: Some(v.glow),
+            exterior: Some(v.exterior),
+            fringe: Some(v.fringe),
         }
     }
     fn diff(b: &Glass, n: &Glass) -> GlassPatch {
@@ -353,6 +360,8 @@ impl Patchable for Glass {
             bevel_width: pick(b.bevel_width, n.bevel_width),
             inner_shadow: pick(b.inner_shadow, n.inner_shadow),
             glow: pick(b.glow, n.glow),
+            exterior: pick(b.exterior, n.exterior),
+            fringe: pick(b.fringe, n.fringe),
         }
     }
 }
@@ -449,11 +458,15 @@ pub struct Glass {
     pub inner_shadow: f32,
     /// the layer's own colour glowing round it, 0 .. 1
     pub glow: f32,
+    /// the edge light also on the outer side of the edge (Icon Composer's "Exterior" specular), 0 .. 1
+    pub exterior: f32,
+    /// a coloured fringe along the edge, red on its outer side and blue on its inner, as a lens splits light, 0 .. 1
+    pub fringe: f32,
 }
 
 impl Default for Glass {
     fn default() -> Glass {
-        Glass { enabled: false, specular: 0.6, blur: 0.0, refraction: 0.5, translucency: 0.0, shadow: ShadowKind::Neutral, shadow_amount: 0.3, bevel: 0.0, bevel_width: 0.5, inner_shadow: 0.0, glow: 0.0 }
+        Glass { enabled: false, specular: 0.6, blur: 0.0, refraction: 0.5, translucency: 0.0, shadow: ShadowKind::Neutral, shadow_amount: 0.3, bevel: 0.0, bevel_width: 0.5, inner_shadow: 0.0, glow: 0.0, exterior: 0.0, fringe: 0.0 }
     }
 }
 
@@ -966,6 +979,10 @@ impl Writer {
             self.f32(g.inner_shadow);
             self.f32(g.glow);
         }
+        if self.version >= 8 {
+            self.f32(g.exterior);
+            self.f32(g.fringe);
+        }
     }
     fn gradient(&mut self, g: &Gradient) {
         self.rgb(g.a);
@@ -1022,6 +1039,10 @@ impl Writer {
             self.opt(g.bevel_width, |w, v| w.f32(v));
             self.opt(g.inner_shadow, |w, v| w.f32(v));
             self.opt(g.glow, |w, v| w.f32(v));
+        }
+        if self.version >= 8 {
+            self.opt(g.exterior, |w, v| w.f32(v));
+            self.opt(g.fringe, |w, v| w.f32(v));
         }
     }
     fn props_patch(&mut self, p: &PropsPatch) {
@@ -1134,7 +1155,11 @@ impl<'a> Reader<'a> {
         if self.version < 4 {
             return Ok(d);
         }
-        Ok(Glass { bevel: self.f32()?, bevel_width: self.f32()?, inner_shadow: self.f32()?, glow: self.f32()?, ..d })
+        let g = Glass { bevel: self.f32()?, bevel_width: self.f32()?, inner_shadow: self.f32()?, glow: self.f32()?, ..d };
+        if self.version < 8 {
+            return Ok(g);
+        }
+        Ok(Glass { exterior: self.f32()?, fringe: self.f32()?, ..g })
     }
     fn gradient(&mut self) -> Res<Gradient> {
         let (a, b, angle, radial) = (self.rgb()?, self.rgb()?, self.f32()?, self.bool()?);
@@ -1183,6 +1208,8 @@ impl<'a> Reader<'a> {
             bevel_width: if self.version >= 4 { self.opt(|r| r.f32())? } else { None },
             inner_shadow: if self.version >= 4 { self.opt(|r| r.f32())? } else { None },
             glow: if self.version >= 4 { self.opt(|r| r.f32())? } else { None },
+            exterior: if self.version >= 8 { self.opt(|r| r.f32())? } else { None },
+            fringe: if self.version >= 8 { self.opt(|r| r.f32())? } else { None },
         })
     }
     fn props_patch(&mut self) -> Res<PropsPatch> {
@@ -1277,7 +1304,12 @@ fn pack(magic: &[u8; 8], raw: Vec<u8>) -> Vec<u8> {
 
 /// The document as the bytes of a `.memicon` file.
 pub fn encode(doc: &IconDoc) -> Vec<u8> {
-    let mut w = Writer { buf: Vec::new(), version: 7 };
+    encode_as(doc, 8, MAGIC)
+}
+
+/// (version 7 and on share the layout but for the glass fields of version 8)
+fn encode_as(doc: &IconDoc, version: u8, magic: &[u8; 8]) -> Vec<u8> {
+    let mut w = Writer { buf: Vec::new(), version };
     w.str(&doc.name);
     w.variants(&doc.background, |w, b| w.background(b), |w, p| w.background_patch(p));
     w.f32(doc.margin);
@@ -1296,15 +1328,15 @@ pub fn encode(doc: &IconDoc) -> Vec<u8> {
     for n in &doc.nodes {
         w.node(n);
     }
-    pack(MAGIC, w.buf)
+    pack(magic, w.buf)
 }
 
 /// The document in the bytes of a `.memicon` file.
 pub fn decode(bytes: &[u8]) -> Result<IconDoc, String> {
-    if bytes.len() < 17 || (&bytes[..8] != MAGIC && &bytes[..8] != MAGIC_V6 && &bytes[..8] != MAGIC_V5 && &bytes[..8] != MAGIC_V4 && &bytes[..8] != MAGIC_V3 && &bytes[..8] != MAGIC_V2 && &bytes[..8] != MAGIC_V1) {
+    if bytes.len() < 17 || (&bytes[..8] != MAGIC && &bytes[..8] != MAGIC_V7 && &bytes[..8] != MAGIC_V6 && &bytes[..8] != MAGIC_V5 && &bytes[..8] != MAGIC_V4 && &bytes[..8] != MAGIC_V3 && &bytes[..8] != MAGIC_V2 && &bytes[..8] != MAGIC_V1) {
         return Err("this is not a .memicon file".into());
     }
-    let version = if &bytes[..8] == MAGIC_V1 { 1 } else if &bytes[..8] == MAGIC_V2 { 2 } else if &bytes[..8] == MAGIC_V3 { 3 } else if &bytes[..8] == MAGIC_V4 { 4 } else if &bytes[..8] == MAGIC_V5 { 5 } else if &bytes[..8] == MAGIC_V6 { 6 } else { 7 };
+    let version = if &bytes[..8] == MAGIC_V1 { 1 } else if &bytes[..8] == MAGIC_V2 { 2 } else if &bytes[..8] == MAGIC_V3 { 3 } else if &bytes[..8] == MAGIC_V4 { 4 } else if &bytes[..8] == MAGIC_V5 { 5 } else if &bytes[..8] == MAGIC_V6 { 6 } else if &bytes[..8] == MAGIC_V7 { 7 } else { 8 };
     let flags = bytes[8];
     let raw_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
     if raw_len > 256 << 20 {
@@ -1460,6 +1492,26 @@ mod tests {
         assert_eq!(&bytes[..8], MAGIC);
         assert_eq!(decode(&bytes).unwrap(), d);
         assert!(bytes.len() < 400 + 30, "the deflated file is small: {}", bytes.len());
+    }
+
+    #[test]
+    fn the_exterior_light_and_the_fringe_are_kept_and_version_7_still_opens() {
+        let mut d = sample();
+        if let Kind::Layer(l) = &mut d.nodes[0].kind {
+            let mut p = l.props.default;
+            p.glass = Glass { enabled: true, exterior: 0.6, fringe: 0.4, ..p.glass };
+            l.props.set(Appearance::Default, p, &|_, d| *d);
+            l.props.pin(Appearance::Dark, Props { glass: Glass { exterior: 0.2, ..p.glass }, ..p });
+        }
+        assert_eq!(decode(&encode(&d)).unwrap(), d);
+        // the same in version 7: the new settings are not there and read as none
+        let old = decode(&encode_as(&d, 7, MAGIC_V7)).expect("version 7 opens");
+        let Kind::Layer(l) = &old.nodes[0].kind else { panic!() };
+        assert_eq!((l.props.default.glass.exterior, l.props.default.glass.fringe), (0.0, 0.0));
+        assert_eq!(l.props.default.glass.specular, {
+            let Kind::Layer(n) = &d.nodes[0].kind else { panic!() };
+            n.props.default.glass.specular
+        });
     }
 
     #[test]

@@ -184,8 +184,16 @@ pub enum SortBy {
 /// List a directory (folders first when `dirs_first`).
 pub fn list_dir(dir: &Path, show_hidden: bool, sort: SortBy, desc: bool, dirs_first: bool) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
-    for e in fs::read_dir(dir)? {
-        let Ok(e) = e else { continue };
+    // the Trash shows what the other disks threw away too
+    let mut raw: Vec<fs::DirEntry> = fs::read_dir(dir)?.flatten().collect();
+    if dir == trash_path() {
+        for d in disk_trash_files() {
+            if let Ok(rd) = fs::read_dir(d) {
+                raw.extend(rd.flatten());
+            }
+        }
+    }
+    for e in raw {
         let name = e.file_name().to_string_lossy().to_string();
         let hidden = name.starts_with('.');
         if hidden && !show_hidden {
@@ -224,21 +232,8 @@ pub fn list_dir(dir: &Path, show_hidden: bool, sort: SortBy, desc: bool, dirs_fi
 pub fn icon_names(e: &Entry) -> Vec<&'static str> {
     if e.is_dir {
         let home = home();
-        if e.path.parent() == Some(home.as_path()) {
-            let special = match e.name.as_str() {
-                "Desktop" => Some("user-desktop"),
-                "Documents" => Some("folder-documents"),
-                "Downloads" => Some("folder-download"),
-                "Pictures" => Some("folder-pictures"),
-                "Music" => Some("folder-music"),
-                "Videos" => Some("folder-videos"),
-                "Public" => Some("folder-publicshare"),
-                "Templates" => Some("folder-templates"),
-                _ => None,
-            };
-            if let Some(s) = special {
-                return vec![s, "folder"];
-            }
+        if let Some(d) = crate::userdirs::kind_of(&e.path) {
+            return vec![d.icon_name(), "folder"];
         }
         if e.path == home {
             return vec!["user-home", "folder"];
@@ -863,26 +858,139 @@ fn url_encode(p: &str) -> String {
     s
 }
 
-/// Move to the Trash (freedesktop layout). Returns where it went, so it can be restored.
+/// The top folders of the mounted disks (real file systems), for finding their trash folders.
+fn disk_tops() -> Vec<PathBuf> {
+    const REAL: [&str; 11] = ["ext4", "ext3", "ext2", "btrfs", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs", "fuseblk"];
+    let text = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(dev), Some(mp), Some(kind)) = (it.next(), it.next(), it.next()) else { continue };
+        let mp = mp.replace("\\040", " ");
+        if REAL.contains(&kind) && dev.starts_with('/') && !mp.starts_with("/nix/store") && !mp.starts_with("/var/lib/docker") && !out.iter().any(|p| p.as_os_str() == mp.as_str()) {
+            out.push(PathBuf::from(mp));
+        }
+    }
+    out
+}
+
+fn dev_of(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(p).ok().map(|m| m.dev())
+}
+
+/// The top folder of the disk `path` is on (the highest folder above it on the same device).
+fn top_of(path: &Path) -> PathBuf {
+    let start = path.parent().unwrap_or(path);
+    let dev = dev_of(start);
+    let mut top = start.to_path_buf();
+    while let Some(up) = top.parent() {
+        if dev_of(up) != dev {
+            break;
+        }
+        top = up.to_path_buf();
+    }
+    top
+}
+
+/// The trash of another disk, as the specification has it: `$top/.Trash/$uid` when the administrator made a sticky
+/// `.Trash` there, else `$top/.Trash-$uid`, made on the spot. `None` when neither can be had (a disk that is read-only).
+fn disk_trash_base(top: &Path, make: bool) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let uid = unsafe { libc::getuid() };
+    let shared = top.join(".Trash");
+    if let Ok(m) = fs::symlink_metadata(&shared) {
+        if m.is_dir() && m.permissions().mode() & 0o1000 != 0 {
+            let b = shared.join(uid.to_string());
+            if b.is_dir() || (make && fs::create_dir_all(&b).is_ok()) {
+                if make {
+                    let _ = fs::set_permissions(&b, fs::Permissions::from_mode(0o700));
+                }
+                return Some(b);
+            }
+        }
+    }
+    let b = top.join(format!(".Trash-{uid}"));
+    if b.is_dir() || (make && fs::create_dir_all(&b).is_ok()) {
+        if make {
+            let _ = fs::set_permissions(&b, fs::Permissions::from_mode(0o700));
+        }
+        return Some(b);
+    }
+    None
+}
+
+/// The `files` folders of the trash cans on other disks that exist now.
+fn disk_trash_files() -> Vec<PathBuf> {
+    let home_dev = dev_of(&trash_dirs().0.parent().map(Path::to_path_buf).unwrap_or_default());
+    disk_tops().into_iter().filter(|t| dev_of(t) != home_dev || home_dev.is_none()).filter_map(|t| disk_trash_base(&t, false)).map(|b| b.join("files")).filter(|f| f.is_dir()).collect()
+}
+
+/// Where a trashed item's description is: the `info` folder beside the `files` folder it is in.
+fn info_of(item: &Path) -> Option<PathBuf> {
+    let files = item.parent()?;
+    (files.file_name()? == "files").then(|| files.parent().map(|b| b.join("info")))?.filter(|i| i.is_dir())
+}
+
+fn tree_size(p: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(p) else { return 0 };
+    if !m.is_dir() {
+        return m.len();
+    }
+    fs::read_dir(p).map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Move to the Trash (freedesktop layout). A file on another disk goes to that disk's own trash (a move, not a copy to
+/// the home folder). Returns where it went, so it can be restored.
 pub fn trash(path: &Path) -> std::io::Result<PathBuf> {
-    let (files, info) = trash_dirs();
-    fs::create_dir_all(&files)?;
-    fs::create_dir_all(&info)?;
+    let (home_files, home_info) = trash_dirs();
+    let _ = fs::create_dir_all(&home_files);
+    let _ = fs::create_dir_all(&home_info);
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // another disk: its trash folder, and the path in the description is relative to the disk's top
+    let (files, info, recorded) = if dev_of(abs.parent().unwrap_or(&abs)) != dev_of(&home_files) {
+        let top = top_of(&abs);
+        match disk_trash_base(&top, true) {
+            Some(b) if fs::create_dir_all(b.join("files")).is_ok() && fs::create_dir_all(b.join("info")).is_ok() => {
+                let rel = abs.strip_prefix(&top).unwrap_or(&abs).to_string_lossy().into_owned();
+                (b.join("files"), b.join("info"), rel)
+            }
+            _ => (home_files, home_info, abs.to_string_lossy().into_owned()),
+        }
+    } else {
+        (home_files, home_info, abs.to_string_lossy().into_owned())
+    };
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let mut dst = unique_path(&files, &name);
+    let dst = unique_path(&files, &name);
     let final_name = dst.file_name().unwrap().to_string_lossy().to_string();
+    let was_dir = path.is_dir();
+    let size = if was_dir { tree_size(path) } else { 0 };
     if fs::rename(path, &dst).is_err() {
         copy_recursive(path, &dst)?;
-        if path.is_dir() {
+        if was_dir {
             fs::remove_dir_all(path)?;
         } else {
             fs::remove_file(path)?;
         }
     }
-    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let _ = fs::write(info.join(format!("{final_name}.trashinfo")), format!("[Trash Info]\nPath={}\nDeletionDate={}\n", url_encode(&abs.to_string_lossy()), iso_time()));
-    dst = files.join(final_name);
-    Ok(dst)
+    let note = info.join(format!("{final_name}.trashinfo"));
+    let _ = fs::write(&note, format!("[Trash Info]\nPath={}\nDeletionDate={}\n", url_encode(&recorded), iso_time()));
+    if was_dir {
+        // the cache of folder sizes that other programs read to tell how big the trash is
+        let ms = fs::metadata(&note).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
+        if let Some(base) = files.parent() {
+            use std::io::Write;
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(base.join("directorysizes")) {
+                let _ = writeln!(f, "{size} {ms} {}", url_encode(&final_name));
+            }
+        }
+    }
+    Ok(files.join(final_name))
+}
+
+/// Is `p` in a trash can: the home one or one on another disk (`.Trash-<uid>`, `.Trash/<uid>`).
+pub fn in_trash(p: &Path) -> bool {
+    p.starts_with(trash_dirs().0) || p.components().any(|c| c.as_os_str().to_string_lossy().starts_with(".Trash")) && p.components().any(|c| c.as_os_str() == "files")
 }
 
 pub fn trash_path() -> PathBuf {
@@ -890,22 +998,36 @@ pub fn trash_path() -> PathBuf {
 }
 
 pub fn delete_forever(path: &Path) -> std::io::Result<()> {
-    if path.is_dir() {
+    // a thing in a trash takes its description with it
+    let note = info_of(path).zip(path.file_name()).map(|(i, n)| i.join(format!("{}.trashinfo", n.to_string_lossy())));
+    let r = if path.is_dir() && !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    };
+    if r.is_ok() {
+        if let Some(n) = note {
+            let _ = fs::remove_file(n);
+        }
     }
+    r
 }
 
-/// Empty the Trash.
+/// Empty the Trash: the home one and those of the other disks.
 pub fn empty_trash() {
-    let (files, info) = trash_dirs();
-    for d in [files, info] {
-        if let Ok(rd) = fs::read_dir(&d) {
-            for e in rd.flatten() {
-                let _ = delete_forever(&e.path());
+    let mut cans = vec![trash_dirs().0];
+    cans.extend(disk_trash_files());
+    for files in cans {
+        let Some(base) = files.parent().map(Path::to_path_buf) else { continue };
+        for d in [files, base.join("info")] {
+            if let Ok(rd) = fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let _ = if p.is_dir() && !e.file_type().is_ok_and(|t| t.is_symlink()) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+                }
             }
         }
+        let _ = fs::remove_file(base.join("directorysizes"));
     }
 }
 
@@ -934,11 +1056,8 @@ pub fn undo(op: &Undo) -> std::io::Result<()> {
             }
             fs::rename(to, from)?;
             // drop the stale .trashinfo when restoring from the Trash
-            let (files, info) = trash_dirs();
-            if to.starts_with(&files) {
-                if let Some(n) = to.file_name() {
-                    let _ = fs::remove_file(info.join(format!("{}.trashinfo", n.to_string_lossy())));
-                }
+            if let Some((info, n)) = info_of(to).zip(to.file_name()) {
+                let _ = fs::remove_file(info.join(format!("{}.trashinfo", n.to_string_lossy())));
             }
             Ok(())
         }
@@ -1960,6 +2079,44 @@ mod tests {
         assert_eq!(folder_emblem(&mk("few", &["a.png", "b.png"])), None, "two pictures are not a photo folder yet");
         std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
         assert_eq!(folder_emblem(&dir.join("repo")), Some("folder-git"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thing_on_another_disk_goes_to_that_disks_own_trash() {
+        // /dev/shm is a disk of its own (RAM), not the one the scratch home is on
+        let other = Path::new("/dev/shm");
+        if !other.is_dir() || dev_of(other) == dev_of(&std::env::temp_dir()) {
+            eprintln!("no second disk to try with");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("memrium-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+        let work = other.join(format!("memrium-trash-{}", std::process::id()));
+        std::fs::create_dir_all(work.join("album")).unwrap();
+        std::fs::write(work.join("album/a.txt"), "hello").unwrap();
+        std::fs::write(work.join("b.txt"), "x").unwrap();
+        let gone = trash(&work.join("b.txt")).unwrap();
+        let uid = unsafe { libc::getuid() };
+        assert!(gone.starts_with(other.join(format!(".Trash-{uid}/files"))), "{gone:?}");
+        assert!(gone.exists() && !work.join("b.txt").exists());
+        // the home trash got nothing: it was a move, not a copy
+        assert!(!trash_dirs().0.join("b.txt").exists());
+        // the description names the file relative to the top of the disk
+        let note = std::fs::read_to_string(other.join(format!(".Trash-{uid}/info/b.txt.trashinfo"))).unwrap();
+        assert!(note.contains(&format!("Path={}", url_encode(&format!("memrium-trash-{}/b.txt", std::process::id())))), "{note}");
+        // a folder leaves its size in the cache
+        let folder = trash(&work.join("album")).unwrap();
+        let sizes = std::fs::read_to_string(other.join(format!(".Trash-{uid}/directorysizes"))).unwrap();
+        assert!(sizes.starts_with("5 "), "{sizes}");
+        assert!(in_trash(&folder));
+        // deleting it for good takes the description along; so does the undo of a trashing
+        delete_forever(&gone).unwrap();
+        assert!(!other.join(format!(".Trash-{uid}/info/b.txt.trashinfo")).exists());
+        delete_forever(&folder).unwrap();
+        let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
