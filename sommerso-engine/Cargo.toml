@@ -1,0 +1,21 @@
+[package]
+name = "sommerso-engine"
+version = "0.1.0"
+edition = "2021"
+description = "The engine of Sommerso: documents of layers, glass, vectors and 3D objects; reading, drawing and writing them, with no window."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Supchik22/sommerso"
+
+# No window toolkit, no D-Bus, nothing of the desktop: what a program that shows or makes pictures can link.
+[dependencies]
+biformis = { path = "../biformis" }
+bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+pollster = "0.4"
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "25" }
+zip = { version = "2", default-features = false, features = ["deflate"] }

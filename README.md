@@ -16,7 +16,8 @@ that needs it links this crate, not the compositor's library.
 | `thumbs`, `thumbcache`, `video` | thumbnails (the shared freedesktop cache), video frames (document, font and 3D previews moved to `memrium-quicklook`) |
 | `archive` | reading and writing zip, tar, 7z and compressed files |
 | `menu` | menu entries as data |
-| `icondoc`, `iconrender`, `solid`, `svgedit`, `colour`, `appleicon` | Memrium icon documents (`.memicon`) and their renderer |
+| `icondoc`, `iconrender` | the library of icon documents and the icon themes made of it |
+| `sommerso-engine/` | a crate of its own: the engine of [Sommerso](https://github.com/Supchik22/sommerso), documents of layers with glass, vectors and 3D objects, read, drawn and written without a window |
 | `cutout`, `ocr`, `semsearch` | the object cut-out, text recognition and search by meaning (tract, or onnxruntime when installed) |
 | `gpu`, `sysmon` | the graphics cards and the machine's load |
 | `wallpapers` | the wallpapers on the machine |

@@ -151,6 +151,15 @@ pub(super) fn tracer() -> Option<&'static biformis::Device> {
     gpu().map(|g| &g.tracer)
 }
 
+/// Asked once, before the card is first used (see `card_only_when`).
+static ALLOWED: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// The dedicated card is used only if `ask` says so (on battery it may better sleep). To be said before the first picture is
+/// drawn; without it the card is used when there is one.
+pub fn card_only_when(ask: fn() -> bool) {
+    let _ = ALLOWED.set(ask);
+}
+
 fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {
@@ -174,9 +183,8 @@ impl Gpu {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
         // (`MEMRIUM_ICONS_ANY_GPU=1`: any card, the integrated one too, to check the passes against the processor's)
         let any = std::env::var_os("MEMRIUM_ICONS_ANY_GPU").is_some();
-        // the dedicated card, when the preset would start a program there now (gpu.toml: on mains power by default)
-        if !any && !crate::gpu::wants_discrete(crate::gpu::load_mode(), None, crate::gpu::on_ac()) {
-            return Err("the GPU preset keeps the dedicated card off now".into());
+        if !any && ALLOWED.get().is_some_and(|ask| !ask()) {
+            return Err("the program keeps the dedicated card off now".into());
         }
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).map_err(|e| e.to_string())?;
         let info = adapter.get_info();
