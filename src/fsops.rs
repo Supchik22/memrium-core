@@ -110,6 +110,8 @@ fn whole_name_icon(name: &str) -> Option<&'static str> {
         "justfile" => Some("text-x-justfile"),
         ".gitignore" | ".gitattributes" | ".gitmodules" | ".dockerignore" | ".ignore" | ".npmignore" => Some("text-x-gitignore"),
         "flake.nix" | "default.nix" | "shell.nix" => Some("text-x-nix"),
+        ".bashrc" | ".bash_profile" | ".bash_aliases" | ".bash_logout" => Some("application-x-bashscript"),
+        ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" => Some("application-x-zshscript"),
         // settings and secrets kept as variables: `.env`, `.env.local`, `server.env`
         ".envrc" => Some("text-x-env"),
         n if n.starts_with(".env.") || n.ends_with(".env") => Some("text-x-env"),
@@ -257,7 +259,10 @@ pub fn icon_names(e: &Entry) -> Vec<&'static str> {
         "nix" => vec!["text-x-nix"],
         "lock" => vec!["application-x-lock"],
         "md" | "markdown" => vec!["text-markdown", "text-x-generic"],
-        "sh" | "fish" | "bash" | "zsh" => vec!["application-x-shellscript", "text-x-script"],
+        "sh" => vec!["application-x-shellscript", "text-x-script"],
+        "bash" => vec!["application-x-bashscript", "application-x-shellscript", "text-x-script"],
+        "zsh" => vec!["application-x-zshscript", "application-x-shellscript", "text-x-script"],
+        "fish" => vec!["application-x-fishscript", "application-x-shellscript", "text-x-script"],
         "rs" => vec!["text-rust", "text-x-script"],
         "py" => vec!["text-x-python", "text-x-script"],
         "css" => vec!["text-css"],
@@ -2051,6 +2056,10 @@ mod tests {
             assert_eq!(first(name), "text-x-env", "{name}");
         }
         assert_ne!(first("environment.txt"), "text-x-env");
+        assert_eq!(first("setup.bash"), "application-x-bashscript");
+        assert_eq!(first(".zshrc"), "application-x-zshscript");
+        // a theme without a picture for one shell shows its shell script
+        assert_eq!(icon_names(&file("config.fish"))[..2], ["application-x-fishscript", "application-x-shellscript"]);
         assert_eq!(first("install.sh"), "application-x-shellscript");
         assert_eq!(first("main.rs"), "text-rust");
         // the build files and notes are read as code and text (so that their lines are drawn on the icon)
