@@ -342,7 +342,9 @@ fn blank_page(base: &image::RgbaImage) -> Option<(image::RgbaImage, Page)> {
     let (pw, ph) = ((x1 - x0) as f32, (y1 - y0) as f32);
     // an icon that is a thing of its own (a printer, a snake) is not a page to write on: a page stands and fills its box
     let solid = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).filter(|(x, y)| base.get_pixel(*x, *y).0[3] > 220).count() as f32;
-    if pw > ph * 0.95 || solid < (pw + 1.0) * (ph + 1.0) * 0.85 {
+    // (its left corners are there too: a robot standing on its script has ears in their place)
+    let corner = |y: f32| base.get_pixel(x0 + (pw * 0.1) as u32, y as u32).0[3] > 220;
+    if !corner(y0 as f32 + ph * 0.05) || !corner(y1 as f32 - ph * 0.05) || pw > ph * 0.95 || solid < (pw + 1.0) * (ph + 1.0) * 0.85 {
         return None;
     }
     let inset = (pw * 0.09).max(3.0);
@@ -564,6 +566,13 @@ mod code_tests {
             }
         }
         assert!(code_preview(&wide, &src, false).is_none());
+        let mut eared = page.clone();
+        for y in 14..30 {
+            for x in 29..45 {
+                eared.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        assert!(code_preview(&eared, &src, false).is_none());
         assert!(code_preview(&holes, &src, false).is_none());
         let bin = dir.join("data.json");
         std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();

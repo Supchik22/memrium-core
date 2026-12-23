@@ -76,7 +76,8 @@ pub fn kind_of(name: &str, is_dir: bool) -> Kind {
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" => Kind::Video,
         "zip" | "tar" | "gz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "iso" => Kind::Archive,
         "rs" | "py" | "js" | "mjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cpp" | "cc" | "hpp" | "go" | "java" | "kt" | "cs" | "php" | "rb" | "pl" | "swift" | "zig" | "sh" | "bash" | "fish" | "nix" | "toml"
-        | "json" | "yaml" | "yml" | "html" | "htm" | "css" | "scss" | "wgsl" | "glsl" | "lua" | "xml" | "sql" | "lock" | "cmake" | "mk" | "diff" | "patch" | "ron" | "vue" | "svelte" | "hs" | "dart" | "kts" | "pm" | "jl" | "ex" | "exs" | "erl" | "scala" | "clj" => Kind::Code,
+        | "json" | "yaml" | "yml" | "html" | "htm" | "css" | "scss" | "wgsl" | "glsl" | "lua" | "xml" | "sql" | "lock" | "cmake" | "mk" | "diff" | "patch" | "ron" | "vue" | "svelte" | "hs" | "dart" | "kts" | "pm" | "jl" | "ex" | "exs" | "erl" | "scala" | "clj"
+        | "gd" | "tscn" | "tres" | "gdshader" | "gdshaderinc" | "godot" | "gdextension" | "import" => Kind::Code,
         "txt" | "md" | "markdown" | "rst" | "adoc" | "org" | "tex" | "pdf" | "doc" | "docx" | "odt" | "rtf" | "log" | "csv" | "epub" | "ini" | "conf" | "cfg" | "nfo" => Kind::Text,
         // files known by their whole name: the build files of a project are code, the notes beside it are text
         _ => match whole_name_icon(name) {
@@ -102,6 +103,8 @@ fn whole_name_icon(name: &str) -> Option<&'static str> {
         "poetry.lock" | "uv.lock" | "pipfile.lock" => Some("text-x-python"),
         "composer.lock" => Some("application-x-php"),
         "gemfile.lock" => Some("text-x-ruby"),
+        // Godot's own settings beside a project
+        "export_presets.cfg" | "plugin.cfg" => Some("application-x-godot-config"),
         "go.sum" | "go.mod" => Some("text-x-go"),
         "bun.lock" | "deno.lock" => Some("application-x-lock"),
         "makefile" | "gnumakefile" | "bsdmakefile" => Some("text-x-makefile"),
@@ -265,6 +268,14 @@ pub fn icon_names(e: &Entry) -> Vec<&'static str> {
         "fish" => vec!["application-x-fishscript", "application-x-shellscript", "text-x-script"],
         "rs" => vec!["text-rust", "text-x-script"],
         "py" => vec!["text-x-python", "text-x-script"],
+        // Godot (the project, scene, resource and shader have the names the MIME database gives them)
+        "godot" => vec!["application-x-godot-project"],
+        "gd" => vec!["application-x-gdscript", "text-x-script"],
+        "tscn" => vec!["application-x-godot-scene"],
+        "scn" => vec!["application-x-godot-binary-scene", "application-x-godot-scene"],
+        "tres" | "res" => vec!["application-x-godot-resource"],
+        "gdshader" | "gdshaderinc" => vec!["application-x-godot-shader"],
+        "gdextension" | "import" => vec!["application-x-godot-config", "text-x-ini"],
         "css" => vec!["text-css"],
         "scss" | "sass" => vec!["text-x-scss", "text-css"],
         "xml" => vec!["text-xml", "application-xml"],
@@ -2057,6 +2068,12 @@ mod tests {
         }
         assert_ne!(first("environment.txt"), "text-x-env");
         assert_eq!(first("setup.bash"), "application-x-bashscript");
+        assert_eq!(first("project.godot"), "application-x-godot-project");
+        assert_eq!(first("player.gd"), "application-x-gdscript");
+        assert_eq!(first("main.tscn"), "application-x-godot-scene");
+        assert_eq!(first("export_presets.cfg"), "application-x-godot-config");
+        assert_eq!(first("icon.svg.import"), "application-x-godot-config");
+        assert_eq!(kind_of("player.gd", false), Kind::Code);
         assert_eq!(first(".zshrc"), "application-x-zshscript");
         // a theme without a picture for one shell shows its shell script
         assert_eq!(icon_names(&file("config.fish"))[..2], ["application-x-fishscript", "application-x-shellscript"]);
