@@ -110,6 +110,9 @@ fn whole_name_icon(name: &str) -> Option<&'static str> {
         "justfile" => Some("text-x-justfile"),
         ".gitignore" | ".gitattributes" | ".gitmodules" | ".dockerignore" | ".ignore" | ".npmignore" => Some("text-x-gitignore"),
         "flake.nix" | "default.nix" | "shell.nix" => Some("text-x-nix"),
+        // settings and secrets kept as variables: `.env`, `.env.local`, `server.env`
+        ".envrc" => Some("text-x-env"),
+        n if n.starts_with(".env.") || n.ends_with(".env") => Some("text-x-env"),
         _ => None,
     };
     if known.is_some() {
@@ -2044,6 +2047,10 @@ mod tests {
         assert_eq!(first("config.toml"), "application-toml");
         // an ordinary note and a script that only has the word in its name
         assert_eq!(first("CONCEPT.md"), "text-markdown");
+        for name in [".env", ".env.local", "server.env", ".envrc"] {
+            assert_eq!(first(name), "text-x-env", "{name}");
+        }
+        assert_ne!(first("environment.txt"), "text-x-env");
         assert_eq!(first("install.sh"), "application-x-shellscript");
         assert_eq!(first("main.rs"), "text-rust");
         // the build files and notes are read as code and text (so that their lines are drawn on the icon)

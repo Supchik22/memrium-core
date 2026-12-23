@@ -340,6 +340,11 @@ fn blank_page(base: &image::RgbaImage) -> Option<(image::RgbaImage, Page)> {
         return None;
     }
     let (pw, ph) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    // an icon that is a thing of its own (a printer, a snake) is not a page to write on: a page stands and fills its box
+    let solid = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).filter(|(x, y)| base.get_pixel(*x, *y).0[3] > 220).count() as f32;
+    if pw > ph * 0.95 || solid < (pw + 1.0) * (ph + 1.0) * 0.85 {
+        return None;
+    }
     let inset = (pw * 0.09).max(3.0);
     let (left, right) = (x0 as f32 + inset, x1 as f32 - inset);
     let (top, bottom) = ((y0 as f32 + inset * 1.2) as u32, (y1 as f32 - inset) as u32);
@@ -547,6 +552,19 @@ mod code_tests {
         let blue = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[3] == 255 && p.0[2] > 180 && p.0[0] < 90).count();
         assert!(blue(&stamped) > 40, "the badge is a stamp now: {}", blue(&stamped));
         assert_eq!(blue(&img), 0, "no badge, no stamp");
+        // a thing that is no page (wide, or full of holes) is left as it is
+        let mut wide = image::RgbaImage::new(128, 128);
+        let mut holes = page.clone();
+        for y in 14..114 {
+            for x in 10..118 {
+                wide.put_pixel(x, y, image::Rgba([250, 251, 252, 255]));
+            }
+            for x in 50..80 {
+                holes.put_pixel(x, y.min(90), image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        assert!(code_preview(&wide, &src, false).is_none());
+        assert!(code_preview(&holes, &src, false).is_none());
         let bin = dir.join("data.json");
         std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
         assert!(code_preview(&page, &bin, false).is_none());
