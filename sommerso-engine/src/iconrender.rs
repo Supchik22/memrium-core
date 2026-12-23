@@ -689,6 +689,62 @@ struct Place {
     off: [f32; 2],
 }
 
+/// A part of the picture of a document's square ([`Renderer::render_part`]), in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Part {
+    /// the side of the whole square
+    pub side: u32,
+    /// where in it the part begins
+    pub at: [i32; 2],
+    /// how big the part is
+    pub size: [u32; 2],
+}
+
+/// The layers of a document with no glass, ready to be laid on each other.
+enum Flat<'a> {
+    Layer(&'a Layer, Props),
+    Group(Vec<Flat<'a>>, Props),
+}
+
+/// ... and drawn, for some rows.
+enum Drawn {
+    Layer(RgbaImage, Props),
+    Group(Vec<Drawn>, Props),
+}
+
+/// The colour `cs` of alpha `a` over `under`, premultiplied (`put` of one pixel).
+#[inline(always)]
+fn over(under: [f32; 4], cs: [f32; 3], a: f32, mode: Blend) -> [f32; 4] {
+    let ab = under[3];
+    let mix = |k: usize| {
+        let cb = if ab > 0.0 { (under[k] / ab).clamp(0.0, 1.0) } else { 0.0 };
+        (1.0 - ab) * a * cs[k] + (1.0 - a) * under[k] + ab * a * blend_channel(mode, cb, cs[k])
+    };
+    [mix(0), mix(1), mix(2), a + ab - a * ab]
+}
+
+/// Row `y` of `all` laid over `row`.
+fn lay(all: &[Drawn], y: usize, row: &mut [[f32; 4]]) {
+    for d in all {
+        match d {
+            Drawn::Layer(img, p) => {
+                let line = &img.as_raw()[y * row.len() * 4..][..row.len() * 4];
+                for (u, q) in row.iter_mut().zip(line.chunks_exact(4)).filter(|(_, q)| q[3] != 0) {
+                    let a = (q[3] as f32 / 255.0 * p.opacity).clamp(0.0, 1.0);
+                    *u = over(*u, [q[0], q[1], q[2]].map(|v| v as f32 / 255.0), a, p.blend);
+                }
+            }
+            Drawn::Group(inside, p) => {
+                let mut own = vec![[0.0f32; 4]; row.len()];
+                lay(inside, y, &mut own);
+                for (u, q) in row.iter_mut().zip(&own).filter(|(_, q)| q[3] > 0.0) {
+                    *u = over(*u, [q[0] / q[3], q[1] / q[3], q[2] / q[3]], (q[3] * p.opacity).clamp(0.0, 1.0), p.blend);
+                }
+            }
+        }
+    }
+}
+
 impl Renderer {
     /// The rays a side of a pixel of a careful picture of 3D objects `n` pixels across: 3 by 3 for a small icon, where
     /// every pixel shows; 2 by 2 for a big one, as smooth to the eye and twice as quick.
@@ -839,7 +895,7 @@ impl Renderer {
         let plain = match plain {
             Ok(img) => img,
             Err(plain_key) => {
-                let mut img = self.tree(layer, props).and_then(|t| photo.then(|| svgedit::rasterize_photo(&t, n)).flatten().or_else(|| svgedit::rasterize_tree(&t, n))).unwrap_or_else(|| RgbaImage::new(n, n));
+                let mut img = self.drawing(layer, props, photo, n, [0, 0], [n, n]);
                 if let Some(g) = props.gradient {
                     paint_gradient(&mut img, &g);
                 }
@@ -861,6 +917,20 @@ impl Renderer {
         self.keep(key, n, img.clone());
         prof(0, since);
         img
+    }
+
+    /// The part `size` big at `at` of a layer's drawing `n` pixels wide, in its own colours. `photo`: a photo is as sharp as
+    /// it can be.
+    fn drawing(&mut self, layer: &Layer, props: &Props, photo: bool, n: u32, at: [i32; 2], size: [u32; 2]) -> RgbaImage {
+        // (nothing else is worth looking into for a photo; one shape's colour does nothing to it)
+        if photo && layer.svg.contains("<image") {
+            let engine = self.engine.clone();
+            let read = engine.kept().photos.get(hash_of(&[&|h| layer.svg.hash(h)]), || self.tree(layer, props));
+            if let Some(Some(p)) = read.get() {
+                return p.draw(n, at, size);
+            }
+        }
+        self.tree(layer, props).and_then(|t| svgedit::rasterize_part(&t, n, at, size)).unwrap_or_else(|| RgbaImage::new(size[0], size[1]))
     }
 
     fn keep(&mut self, key: u64, n: u32, img: Arc<RgbaImage>) {
@@ -1118,18 +1188,152 @@ impl Renderer {
 
     /// What is in the frame of the document's canvas (`Canvas`), its longer side `long` pixels. Of an icon it is `render`.
     pub fn render_canvas(&mut self, doc: &IconDoc, app: Appearance, long: u32) -> RgbaImage {
-        /// a bigger square is drawn this big and stretched: at 4096 it takes a gigabyte
+        /// a bigger square with glass in it is drawn this big and stretched: at 4096 it takes a gigabyte
         const MOST: f32 = 4096.0;
         let c = doc.canvas;
         if c.is_whole() {
             return self.render(doc, app, long);
         }
-        let side = (long as f32 / c.frame[2].max(c.frame[3])).round().clamp(8.0, MOST);
+        let side = (long as f32 / c.frame[2].max(c.frame[3])).round().max(8.0);
+        let part = Part { side: side as u32, at: [c.frame[0], c.frame[1]].map(|v| (v * side).round() as i32), size: c.pixels(long) };
+        if let Some(img) = self.render_part(doc, app, part) {
+            return img;
+        }
+        let side = side.min(MOST);
         let img = self.render(doc, app, side as u32);
         let [x, y, w, h] = c.frame.map(|v| (v * side).round() as u32);
         let part = image::imageops::crop_imm(&img, x, y, w.max(1), h.max(1)).to_image();
         let [w, h] = c.pixels(long);
         if part.dimensions() == (w, h) { part } else { image::imageops::resize(&part, w, h, image::imageops::FilterType::CatmullRom) }
+    }
+
+    /// The look the settings of `app` are taken from, and whether it is tinted in the icon's own colour (as `render` does it).
+    fn drawn_from(&self, doc: &IconDoc, app: Appearance) -> (Appearance, bool) {
+        if self.tint_by_icon { (app, app.is_tinted()) } else { doc.source(app) }
+    }
+
+    /// The layers of a picture that nothing is done to but to lay them on each other: no glass, no plate and no 3D object,
+    /// whose every pixel hangs on those around it. None: it is not such a one.
+    fn flat_layers<'a>(&self, doc: &'a IconDoc, app: Appearance) -> Option<Vec<Flat<'a>>> {
+        fn all<'a>(r: &Renderer, nodes: &'a [Node], app: Appearance) -> Option<Vec<Flat<'a>>> {
+            let mut out = Vec::new();
+            for n in nodes {
+                let p = r.palette().props(n, app);
+                if !p.visible {
+                    continue;
+                }
+                match &n.kind {
+                    // (a gradient goes by the box of the whole shape)
+                    Kind::Layer(l) if p.glass.enabled || p.gradient.is_some() || crate::solid::Solid::is(&l.svg) => return None,
+                    Kind::Layer(l) => out.push(Flat::Layer(l, p)),
+                    Kind::Group(g) => {
+                        let still = (p.scale - 1.0).abs() < 1e-4 && p.offset == [0.0, 0.0];
+                        if !still || (p.glass_mode == GlassMode::Combined && p.glass.enabled) {
+                            return None;
+                        }
+                        let inside = all(r, &g.children, app)?;
+                        // (a plain group is none)
+                        if (p.opacity - 1.0).abs() < 1e-4 && p.blend == Blend::Normal {
+                            out.extend(inside);
+                        } else {
+                            out.push(Flat::Group(inside, p));
+                        }
+                    }
+                }
+            }
+            Some(out)
+        }
+        let app = self.drawn_from(doc, app).0;
+        if doc.context != IconContext::Picture || self.bare || self.plate_for(doc, app).fill != FillKind::None {
+            return None;
+        }
+        all(self, &doc.nodes, app)
+    }
+
+    /// Whether [`render_part`](Renderer::render_part) can draw `doc` in the look `app`.
+    pub fn has_parts(&self, doc: &IconDoc, app: Appearance) -> bool {
+        self.flat_layers(doc, app).is_some()
+    }
+
+    /// A part of the picture of `doc`, however big the whole of it is: only the part is drawn. Without what is behind it
+    /// (`backdrop`). None for a document that has to be drawn whole: one with glass, a plate or a 3D object, and every icon.
+    pub fn render_part(&mut self, doc: &IconDoc, app: Appearance, part: Part) -> Option<RgbaImage> {
+        /// this many pixels at a time, as each layer has a picture of its own until they are laid on each other
+        const AT_ONCE: u32 = 16 << 20;
+        let layers = self.flat_layers(doc, app)?;
+        let (app, by_icon) = self.drawn_from(doc, app);
+        let own = self.tint_override;
+        if by_icon && app.is_tinted() && own.is_none() {
+            self.tint_override = Some(self.icon_colour(doc));
+        }
+        (self.object, self.fit) = (true, 1.0);
+        let [w, h] = part.size;
+        let mut out = RgbaImage::new(w, h);
+        let high = (AT_ONCE / w.max(1)).clamp(1, h.max(1));
+        for y in (0..h).step_by(high as usize) {
+            let band = Part { at: [part.at[0], part.at[1] + y as i32], size: [w, high.min(h - y)], ..part };
+            let mut drawn = self.draw_flat(&layers, app, band);
+            let to = &mut out.as_mut()[(y as usize * w as usize) * 4..][..band.size[1] as usize * w as usize * 4];
+            // (one photo and nothing more is what most of them are)
+            if let [Drawn::Layer(img, p)] = &mut drawn[..] {
+                if p.opacity == 1.0 {
+                    to.copy_from_slice(img.as_raw());
+                    continue;
+                }
+            }
+            crate::photo::rows(to, w as usize * 4, |y, row| {
+                let mut sums = vec![[0.0f32; 4]; w as usize];
+                lay(&drawn, y, &mut sums);
+                for (p, s) in row.chunks_exact_mut(4).zip(&sums) {
+                    let a = s[3].clamp(0.0, 1.0);
+                    let un = |v: f32| if a > 0.0 { ((v / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8 } else { 0 };
+                    p.copy_from_slice(&[un(s[0]), un(s[1]), un(s[2]), (a * 255.0 + 0.5) as u8]);
+                }
+            });
+        }
+        self.tint_override = own;
+        Some(out)
+    }
+
+    fn draw_flat(&mut self, layers: &[Flat<'_>], app: Appearance, part: Part) -> Vec<Drawn> {
+        layers
+            .iter()
+            .map(|l| match l {
+                Flat::Group(inside, p) => Drawn::Group(self.draw_flat(inside, app, part), *p),
+                Flat::Layer(l, p) => Drawn::Layer(self.layer_part(l, p, app, (p.scale, p.offset), part), *p),
+            })
+            .collect()
+    }
+
+    /// The part of the square that `part` is, of one layer alone: scaled and shifted by `place`, in the colours of the look.
+    fn layer_part(&mut self, layer: &Layer, p: &Props, app: Appearance, place: (f32, [f32; 2]), part: Part) -> RgbaImage {
+        let nf = part.side as f32;
+        // (as `draw_node` places it, by whole pixels)
+        let m = (nf * place.0).round().max(8.0) as u32;
+        let from = [0, 1].map(|k| part.at[k] - (nf / 2.0 + place.1[k] * nf - m as f32 / 2.0).round() as i32);
+        // only what is in the drawing's own square is drawn
+        let a = from.map(|v| v.clamp(0, m as i32));
+        let b = [0, 1].map(|k| (from[k] + part.size[k] as i32).clamp(0, m as i32));
+        if b[0] <= a[0] || b[1] <= a[1] {
+            return RgbaImage::new(part.size[0], part.size[1]);
+        }
+        let size = [0, 1].map(|k| (b[k] - a[k]) as u32);
+        let mut img = self.drawing(layer, p, true, m, a, size);
+        let by = self.palette();
+        if (app.is_clear() && by.clear != ClearStyle::Colour) || app.is_tinted() {
+            crate::photo::rows(img.as_mut(), size[0] as usize * 4, |_, row| {
+                for p in row.chunks_exact_mut(4).filter(|p| p[3] != 0) {
+                    let c = treat([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], app, &by);
+                    (0..3).for_each(|k| p[k] = (c[k] * 255.0 + 0.5) as u8);
+                }
+            });
+        }
+        if size == part.size {
+            return img;
+        }
+        let mut out = RgbaImage::new(part.size[0], part.size[1]);
+        image::imageops::replace(&mut out, &img, (a[0] - from[0]) as i64, (a[1] - from[1]) as i64);
+        out
     }
 
     /// `render` on the processor.
@@ -1417,6 +1621,28 @@ impl Renderer {
             }
         }
         None
+    }
+
+    /// `silhouette` of only a part of the square, of a document that has parts.
+    pub fn silhouette_part(&mut self, doc: &IconDoc, app: Appearance, id: u32, part: Part) -> Option<RgbaImage> {
+        fn gather<'a>(node: &'a Node, out: &mut Vec<(u32, &'a Node, &'a Layer)>) {
+            match &node.kind {
+                Kind::Layer(l) => out.push((node.id, node, l)),
+                Kind::Group(g) => g.children.iter().for_each(|c| gather(c, out)),
+            }
+        }
+        let from = doc.source(app).0;
+        let mut layers = Vec::new();
+        gather(doc.find(id)?, &mut layers);
+        let mut out = RgbaImage::from_pixel(part.size[0], part.size[1], Rgba([255, 255, 255, 0]));
+        for (id, node, layer) in layers {
+            let (s, o, _) = Self::placement(doc, app, id)?;
+            let props = self.palette().props(node, from);
+            // (its shape only: no look's colours)
+            let img = self.layer_part(layer, &props, Appearance::Default, (s, o), part);
+            out.pixels_mut().zip(img.pixels()).for_each(|(o, p)| o[3] = o[3].max(p[3]));
+        }
+        Some(out)
     }
 
     /// The shape of node `id` (a layer, or all the layers of a group) as the silhouette drawn on the icon, for outlining it.
@@ -1959,7 +2185,7 @@ pub fn import_svg(name: &str, svg_text: &str) -> Result<IconDoc, Error> {
                     let e = &elements[*i];
                     let label = if e.id.is_empty() { format!("{} {}", e.tag, i + 1) } else { e.id.clone() };
                     let id = out.fresh_id();
-                    nodes.push(Node { id, name: label, kind: Kind::Layer(Layer { svg: doc.render_text(&[], Some(*i)), props: Variants::new(Props::default()) }) });
+                    nodes.push(Node { id, name: label, kind: Kind::Layer(Layer { svg: doc.render_text(&[], Some(*i)).into(), props: Variants::new(Props::default()) }) });
                 }
                 Outline::Group { name, children } => {
                     let kids = build(doc, children, elements, out);
@@ -2273,7 +2499,7 @@ mod tests {
         // and a glass jar as a 3D layer (with its own shadow and fringe)
         if let Some(Kind::Layer(l)) = doc.find_mut(ids[0]).map(|n| &mut n.kind) {
             let jar = crate::solid::Solid { material: crate::solid::Material::Crystal, fringe: 1.0, ..crate::solid::Solid::default() };
-            l.svg = jar.to_svg();
+            l.svg = jar.to_svg().into();
         }
         let mut r = renderer();
         r.tune.edge_glow = 1.0;

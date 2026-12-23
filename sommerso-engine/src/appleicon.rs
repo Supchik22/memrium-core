@@ -469,7 +469,7 @@ pub fn import(dir: &Path, by: &Palette) -> Result<IconDoc, Error> {
                 props.fill = None;
             }
             let id = doc.fresh_id();
-            let mut node = Node { id, name: lname, kind: Kind::Layer(Layer { svg, props: Variants::new(props) }) };
+            let mut node = Node { id, name: lname, kind: Kind::Layer(Layer { svg: svg.into(), props: Variants::new(props) }) };
             for look in [Appearance::Dark, Appearance::TintedLight, Appearance::ClearLight] {
                 if has_special(l, look, &["fill-specializations", "opacity-specializations", "blend-mode-specializations", "hidden-specializations"]) {
                     let p = tweak(by.props(&node, look), l, look, false);

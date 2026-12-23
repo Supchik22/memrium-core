@@ -771,11 +771,71 @@ impl Default for Background {
     }
 }
 
+/// The text of a drawing. Copies of it are one text (that of a photo takes tens of megabytes, and every step of Undo has
+/// it), and its sum is worked out once, when it is made: it is what the drawing is known by.
+#[derive(Clone)]
+pub struct Svg {
+    text: std::sync::Arc<str>,
+    sum: u64,
+}
+
+impl Svg {
+    /// The text itself.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl From<String> for Svg {
+    fn from(text: String) -> Svg {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(text.as_str(), &mut h);
+        Svg { sum: std::hash::Hasher::finish(&h), text: text.into() }
+    }
+}
+
+impl From<&str> for Svg {
+    fn from(text: &str) -> Svg {
+        text.to_string().into()
+    }
+}
+
+impl std::ops::Deref for Svg {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Svg {
+    fn eq(&self, other: &Svg) -> bool {
+        std::sync::Arc::ptr_eq(&self.text, &other.text) || (self.sum == other.sum && self.text == other.text)
+    }
+}
+
+impl std::hash::Hash for Svg {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.sum);
+    }
+}
+
+impl std::fmt::Display for Svg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::fmt::Debug for Svg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Svg({} bytes, {:016x})", self.text.len(), self.sum)
+    }
+}
+
 /// One drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// a whole SVG document with this one shape in it (so a layer needs nothing else)
-    pub svg: String,
+    pub svg: Svg,
     /// its settings in every look
     pub props: Variants<Props>,
 }
@@ -1530,7 +1590,7 @@ impl<'a> Reader<'a> {
         let id = self.u32()?;
         let name = self.str()?;
         let kind = match self.u8()? {
-            0 => Kind::Layer(Layer { svg: self.str()?, props: self.variants(|r| r.props(), |r| r.props_patch())? }),
+            0 => Kind::Layer(Layer { svg: self.str()?.into(), props: self.variants(|r| r.props(), |r| r.props_patch())? }),
             1 => {
                 let props = self.variants(|r| r.props(), |r| r.props_patch())?;
                 let n = self.u32()? as usize;
@@ -1708,7 +1768,7 @@ mod tests {
             id: g,
             name: "Group".into(),
             kind: Kind::Group(Group {
-                children: vec![Node { id: b, name: "blue".into(), kind: Kind::Layer(Layer { svg: "<svg>x</svg>".repeat(200), props: Variants::new(Props::default()) }) }],
+                children: vec![Node { id: b, name: "blue".into(), kind: Kind::Layer(Layer { svg: "<svg>x</svg>".repeat(200).into(), props: Variants::new(Props::default()) }) }],
                 props: Variants { default: Props { glass_mode: GlassMode::Combined, ..Props::default() }, slots: [PropsPatch::default(), PropsPatch::default(), PropsPatch::default(), PropsPatch { visible: Some(false), ..PropsPatch::default() }, PropsPatch::default()] },
             }),
         });
@@ -1885,7 +1945,7 @@ mod tests {
         let mut d = IconDoc::new("t");
         let ids: Vec<u32> = (0..4).map(|_| d.fresh_id()).collect();
         for (k, id) in ids.iter().enumerate() {
-            d.nodes.push(Node { id: *id, name: format!("l{k}"), kind: Kind::Layer(Layer { svg: String::new(), props: Variants::new(Props::default()) }) });
+            d.nodes.push(Node { id: *id, name: format!("l{k}"), kind: Kind::Layer(Layer { svg: "".into(), props: Variants::new(Props::default()) }) });
         }
         let order = |d: &IconDoc| d.nodes.iter().map(|n| n.id).collect::<Vec<u32>>();
         assert_eq!(order(&d), vec![1, 2, 3, 4]);

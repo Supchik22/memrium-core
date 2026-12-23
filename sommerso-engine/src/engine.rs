@@ -66,6 +66,8 @@ pub(crate) struct Inner {
     pub studios: Shelf<u32, Arc<Studio>>,
     /// the outline of the plate blurred, for its glass edge
     pub edges: Shelf<u64, Blurs>,
+    /// the photos drawn, read
+    pub photos: crate::photo::Photos,
 }
 
 impl Default for Inner {
@@ -83,6 +85,7 @@ impl Default for Inner {
             flats: Shelf::new(12),
             studios: Shelf::new(1),
             edges: Shelf::new(4),
+            photos: Default::default(),
         }
     }
 }
