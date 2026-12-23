@@ -3,7 +3,7 @@
 //! saved in the `.memicon` format, a small binary container of our own:
 //!
 //! ```text
-//!   "MEMICON8"            8 bytes   magic and format version (versions 1 to 7 are still read)
+//!   "MEMICON8"            8 bytes   magic and format version (versions 1 to 7 are still read; 9 when a glass is evenly see-through)
 //!   flags                 1 byte    bit 0: the payload is deflated
 //!   raw length            u32 LE    size of the payload before deflating
 //!   payload               ...       the document, written field by field (see `Writer`)
@@ -20,6 +20,8 @@ use std::path::Path;
 
 /// The first bytes of a `.memicon` file as it is written now.
 pub const MAGIC: &[u8; 8] = b"MEMICON8";
+/// ... and of one with a glass that is evenly see-through, which version 8 cannot say.
+const MAGIC_V9: &[u8; 8] = b"MEMICON9";
 const MAGIC_V7: &[u8; 8] = b"MEMICON7";
 const MAGIC_V6: &[u8; 8] = b"MEMICON6";
 const MAGIC_V5: &[u8; 8] = b"MEMICON5";
@@ -399,6 +401,8 @@ pub struct GlassPatch {
     pub exterior: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fringe: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub even: Option<bool>,
 }
 
 impl Patchable for Glass {
@@ -418,6 +422,7 @@ impl Patchable for Glass {
             glow: p.glow.unwrap_or(self.glow),
             exterior: p.exterior.unwrap_or(self.exterior),
             fringe: p.fringe.unwrap_or(self.fringe),
+            even: p.even.unwrap_or(self.even),
         }
     }
     fn full(v: &Glass) -> GlassPatch {
@@ -435,6 +440,7 @@ impl Patchable for Glass {
             glow: Some(v.glow),
             exterior: Some(v.exterior),
             fringe: Some(v.fringe),
+            even: Some(v.even),
         }
     }
     fn diff(b: &Glass, n: &Glass) -> GlassPatch {
@@ -452,6 +458,7 @@ impl Patchable for Glass {
             glow: pick(b.glow, n.glow),
             exterior: pick(b.exterior, n.exterior),
             fringe: pick(b.fringe, n.fringe),
+            even: pick(b.even, n.even),
         }
     }
 }
@@ -574,11 +581,14 @@ pub struct Glass {
     pub exterior: f32,
     /// a coloured fringe along the edge, red on its outer side and blue on its inner, as a lens splits light, 0 .. 1
     pub fringe: f32,
+    /// the translucency is the same over the whole layer (at 1 nothing of its own colour is left), not a gradient down it
+    #[serde(skip_serializing_if = "is_default")]
+    pub even: bool,
 }
 
 impl Default for Glass {
     fn default() -> Glass {
-        Glass { enabled: false, specular: 0.6, blur: 0.0, refraction: 0.5, translucency: 0.0, shadow: ShadowKind::Neutral, shadow_amount: 0.3, bevel: 0.0, bevel_width: 0.5, inner_shadow: 0.0, glow: 0.0, exterior: 0.0, fringe: 0.0 }
+        Glass { enabled: false, specular: 0.6, blur: 0.0, refraction: 0.5, translucency: 0.0, shadow: ShadowKind::Neutral, shadow_amount: 0.3, bevel: 0.0, bevel_width: 0.5, inner_shadow: 0.0, glow: 0.0, exterior: 0.0, fringe: 0.0, even: false }
     }
 }
 
@@ -1226,6 +1236,9 @@ impl Writer {
             self.f32(g.exterior);
             self.f32(g.fringe);
         }
+        if self.version >= 9 {
+            self.bool(g.even);
+        }
     }
     fn gradient(&mut self, g: &Gradient) {
         self.rgb(g.a);
@@ -1286,6 +1299,9 @@ impl Writer {
         if self.version >= 8 {
             self.opt(g.exterior, |w, v| w.f32(v));
             self.opt(g.fringe, |w, v| w.f32(v));
+        }
+        if self.version >= 9 {
+            self.opt(g.even, |w, v| w.bool(v));
         }
     }
     fn props_patch(&mut self, p: &PropsPatch) {
@@ -1402,7 +1418,7 @@ impl<'a> Reader<'a> {
         if self.version < 8 {
             return Ok(g);
         }
-        Ok(Glass { exterior: self.f32()?, fringe: self.f32()?, ..g })
+        Ok(Glass { exterior: self.f32()?, fringe: self.f32()?, even: self.version >= 9 && self.bool()?, ..g })
     }
     fn gradient(&mut self) -> Res<Gradient> {
         let (a, b, angle, radial) = (self.rgb()?, self.rgb()?, self.f32()?, self.bool()?);
@@ -1453,6 +1469,7 @@ impl<'a> Reader<'a> {
             glow: if self.version >= 4 { self.opt(|r| r.f32())? } else { None },
             exterior: if self.version >= 8 { self.opt(|r| r.f32())? } else { None },
             fringe: if self.version >= 8 { self.opt(|r| r.f32())? } else { None },
+            even: if self.version >= 9 { self.opt(|r| r.bool())? } else { None },
         })
     }
     fn props_patch(&mut self) -> Res<PropsPatch> {
@@ -1545,9 +1562,28 @@ fn pack(magic: &[u8; 8], raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
+impl IconDoc {
+    /// Some glass is evenly see-through, in some look: older programs do not know of it.
+    pub(crate) fn has_even_glass(&self) -> bool {
+        fn in_nodes(nodes: &[Node]) -> bool {
+            nodes.iter().any(|n| {
+                let p = n.props();
+                p.default.glass.even || p.slots.iter().any(|s| s.glass.even.is_some()) || matches!(&n.kind, Kind::Group(g) if in_nodes(&g.children))
+            })
+        }
+        let b = &self.background;
+        b.default.glass.even || b.slots.iter().any(|s| s.glass.even.is_some()) || in_nodes(&self.nodes)
+    }
+}
+
 /// The document as the bytes of a `.memicon` file.
 pub fn encode(doc: &IconDoc) -> Vec<u8> {
-    encode_as(doc, 8, MAGIC)
+    // (only what needs version 9 is written in it: an older program still opens the rest)
+    if doc.has_even_glass() {
+        encode_as(doc, 9, MAGIC_V9)
+    } else {
+        encode_as(doc, 8, MAGIC)
+    }
 }
 
 /// (version 7 and on share the layout but for the glass fields of version 8)
@@ -1576,10 +1612,10 @@ fn encode_as(doc: &IconDoc, version: u8, magic: &[u8; 8]) -> Vec<u8> {
 
 /// The document in the bytes of a `.memicon` file.
 pub fn decode(bytes: &[u8]) -> Result<IconDoc, Error> {
-    if bytes.len() < 17 || (&bytes[..8] != MAGIC && &bytes[..8] != MAGIC_V7 && &bytes[..8] != MAGIC_V6 && &bytes[..8] != MAGIC_V5 && &bytes[..8] != MAGIC_V4 && &bytes[..8] != MAGIC_V3 && &bytes[..8] != MAGIC_V2 && &bytes[..8] != MAGIC_V1) {
+    if bytes.len() < 17 || (&bytes[..8] != MAGIC && &bytes[..8] != MAGIC_V9 && &bytes[..8] != MAGIC_V7 && &bytes[..8] != MAGIC_V6 && &bytes[..8] != MAGIC_V5 && &bytes[..8] != MAGIC_V4 && &bytes[..8] != MAGIC_V3 && &bytes[..8] != MAGIC_V2 && &bytes[..8] != MAGIC_V1) {
         return Err(Error::Foreign("this is not a .memicon file".into()));
     }
-    let version = if &bytes[..8] == MAGIC_V1 { 1 } else if &bytes[..8] == MAGIC_V2 { 2 } else if &bytes[..8] == MAGIC_V3 { 3 } else if &bytes[..8] == MAGIC_V4 { 4 } else if &bytes[..8] == MAGIC_V5 { 5 } else if &bytes[..8] == MAGIC_V6 { 6 } else if &bytes[..8] == MAGIC_V7 { 7 } else { 8 };
+    let version = if &bytes[..8] == MAGIC_V1 { 1 } else if &bytes[..8] == MAGIC_V2 { 2 } else if &bytes[..8] == MAGIC_V3 { 3 } else if &bytes[..8] == MAGIC_V4 { 4 } else if &bytes[..8] == MAGIC_V5 { 5 } else if &bytes[..8] == MAGIC_V6 { 6 } else if &bytes[..8] == MAGIC_V7 { 7 } else if &bytes[..8] == MAGIC_V9 { 9 } else { 8 };
     let flags = bytes[8];
     let raw_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
     if raw_len > 256 << 20 {
@@ -1712,6 +1748,27 @@ mod tests {
     }
 
     #[test]
+    fn an_even_translucency_is_kept_and_only_it_needs_version_9() {
+        let plain = sample();
+        assert_eq!(&encode(&plain)[..8], MAGIC);
+        let even = |d: &IconDoc| {
+            let bytes = encode(d);
+            assert_eq!(&bytes[..8], MAGIC_V9);
+            assert_eq!(decode(&bytes).unwrap(), *d);
+        };
+        // on a layer, in one look only, and on the plate
+        let mut d = plain.clone();
+        d.nodes[0].props_mut().default.glass.even = true;
+        even(&d);
+        let mut d = plain.clone();
+        d.nodes[0].props_mut().slots[1].glass.even = Some(true);
+        even(&d);
+        let mut d = plain;
+        d.background.default.glass.even = true;
+        even(&d);
+    }
+
+    #[test]
     fn damaged_files_are_refused_not_misread() {
         let bytes = encode(&sample());
         assert!(decode(b"nonsense").is_err());
@@ -1721,7 +1778,7 @@ mod tests {
         assert!(decode(&bad).is_err(), "a flipped byte is caught");
         assert!(decode(&bytes[..bytes.len() - 6]).is_err(), "a cut file is caught");
         let mut other = bytes.clone();
-        other[7] = b'9';
+        other[7] = b'A';
         assert!(decode(&other).is_err(), "another version is not read as this one");
     }
 

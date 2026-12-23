@@ -209,9 +209,20 @@ impl Default for GlassTune {
     }
 }
 
-/// The reference glass, the one the renders are made with unless the user tunes it (chosen by eye by the user, 2026-10-26):
-/// little specular, but a strong fine edge line and soft light along the edge, crisp, much frosting and see-through.
+/// The reference glass, the one the renders are made with unless the user tunes it: light from above and below in the
+/// glass's own colour, and the sides, turned from it, deeper in that colour. The user's standard (a folder of finished
+/// icons, 2026-12-22); `shell/examples/ref_match.rs` measures how near a tuning is to such a folder.
 pub const REFERENCE_GLASS: GlassTune = GlassTune {
+    specular: 0.32, edge_line: 4.1, soft_light: 0.0, rim: 0.567, sheen: 0.0, sharp: 0.617, edge_width: 0.9, edge_sharp: 1.333,
+    refraction: 1.633, lens_width: 1.28, inner_bend: 0.367, blur: 1.9, translucency: 1.4,
+    light: 97.0, shadow: 0.32, shadow_dist: 3.0, shadow_soft: 0.66, corner: 1.2,
+    hue_mix: 0.45, edge_dark: 0.6, inner_dark: 0.15,
+    ..GlassTune::NEUTRAL
+};
+
+/// The reference before 2026-12-22: soft light along the edge and a light rim, no dark sides. What an older settings file
+/// does not say is read from it.
+const SOFT_GLASS: GlassTune = GlassTune {
     specular: 0.32, edge_line: 2.0, soft_light: 3.0, rim: 0.85, sheen: 1.32, sharp: 1.83,
     refraction: 0.5, lens_width: 1.0, dispersion: 1.0, inner_bend: 1.0, blur: 1.9, translucency: 1.4,
     bevel: 0.0, bevel_width: 1.0, inner_shadow: 0.0, glow: 0.0,
@@ -222,12 +233,13 @@ pub const REFERENCE_GLASS: GlassTune = GlassTune {
 };
 
 /// Ready-made looks of the glass, for the buttons of the editor (the first one is the reference).
-pub const GLASS_PRESETS: [(&str, GlassTune); 5] = [
+pub const GLASS_PRESETS: [(&str, GlassTune); 6] = [
     ("Liquid", REFERENCE_GLASS),
     ("Frosted", GlassTune { specular: 0.8, blur: 1.9, refraction: 0.5, translucency: 1.4, shadow: 0.9, shadow_soft: 1.5, sharp: 0.6, ..GlassTune::NEUTRAL }),
     ("Crystal", GlassTune { specular: 1.6, blur: 0.2, refraction: 1.8, translucency: 1.6, shadow: 0.8, shadow_dist: 0.8, shadow_soft: 0.8, sharp: 1.5, ..GlassTune::NEUTRAL }),
     ("Matte", GlassTune { specular: 0.3, refraction: 0.2, translucency: 0.5, shadow: 1.2, shadow_dist: 1.2, shadow_soft: 1.4, sharp: 0.5, ..GlassTune::NEUTRAL }),
     ("Flat", GlassTune { specular: 0.15, blur: 0.0, refraction: 0.0, translucency: 0.0, shadow: 0.4, shadow_dist: 0.6, sharp: 1.0, ..GlassTune::NEUTRAL }),
+    ("Soft", SOFT_GLASS),
 ];
 
 impl GlassTune {
@@ -235,10 +247,10 @@ impl GlassTune {
     /// stays as in the reference.
     pub fn from_text(text: &str) -> GlassTune {
         let v: Vec<f32> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        let mut t = GlassTune::default();
         if v.len() < 5 {
-            return t;
+            return GlassTune::default();
         }
+        let mut t = SOFT_GLASS;
         // (a file from before the light and corner settings has only the first five, and is read with the others neutral)
         if v.len() < 9 {
             t = GlassTune { light: GlassTune::NEUTRAL.light, shadow_dist: 1.0, shadow_soft: 1.0, corner: 1.0, sharp: 1.0, ..t };
@@ -282,6 +294,11 @@ impl GlassTune {
         if self.colour_clear { ClearStyle::Colour } else { self.clear }
     }
 
+    /// This look of the glass with the choices of `now` that are not the glass's: the plate, the clear looks, the dressing.
+    pub fn chosen_over(self, now: &GlassTune) -> GlassTune {
+        GlassTune { plate: now.plate, clear: now.clear, colour_clear: now.colour_clear, dress: now.dress, ..self }
+    }
+
     /// The tuning the plate is drawn with.
     pub(super) fn for_plate(&self) -> GlassTune {
         GlassTune { edge_width: self.edge_width * self.plate_edge, ..*self }
@@ -295,7 +312,8 @@ impl GlassTune {
             specular: (g.specular * self.specular).clamp(0.0, 2.0),
             blur: (g.blur * self.blur).clamp(0.0, 1.0),
             refraction: (g.refraction * self.refraction).clamp(0.0, 2.0),
-            translucency: (g.translucency * self.translucency).clamp(0.0, 1.0),
+            // (an even translucency is taken as it is set: wholly clear is wholly clear with every tuning)
+            translucency: if g.even { g.translucency.clamp(0.0, 1.0) } else { (g.translucency * self.translucency).clamp(0.0, 1.0) },
             shadow_amount: (g.shadow_amount * self.shadow).clamp(0.0, 1.0),
             bevel: (g.bevel + self.bevel).clamp(0.0, 1.0),
             bevel_width: (g.bevel_width * self.bevel_width).clamp(0.0, 1.0),

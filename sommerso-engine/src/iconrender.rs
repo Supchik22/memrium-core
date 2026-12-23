@@ -1772,10 +1772,13 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
 
     // the layer itself
     // (the translucency is a gradient down the layer, as in Apple's icons: opaque at the top, see-through at the bottom)
-    let fade = if glass { TRANSLUCENT_FADE * g.translucency } else { 0.0 };
+    // (or, when asked for, the same all over)
+    let even = glass && g.even;
+    let fade = if even { g.translucency } else if glass { TRANSLUCENT_FADE * g.translucency } else { 0.0 };
     let (top, span) = (bb.y0 as f32, ((bb.y1 - bb.y0) as f32).max(1.0));
     for y in bb.y0..bb.y1 {
-        let see_through = (1.0 - fade * ((y as f32 + 0.5 - top) / span).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let row = if even { 1.0 } else { ((y as f32 + 0.5 - top) / span).clamp(0.0, 1.0) };
+        let see_through = (1.0 - fade * row).clamp(0.0, 1.0);
         for i in y * n + bb.x0..y * n + bb.x1 {
             let la = layer.c[3][i];
             if la <= 0.0 {
@@ -1840,13 +1843,22 @@ fn composite_any(accum: &mut Buf, mut layer: Buf, p: &Props, mask: Option<&[f32]
             }
             // (no pixel is skipped for being deep inside: the sheen lies over the whole glass, and a cut by the distance to
             // the edge showed as a square in the middle of the plate)
-            let (nx, ny) = (nrm_x[i], nrm_y[i]);
-            let nd = nx * lx + ny * ly;
+            // (in a stroke thinner than the lens the lens's slope is that of both edges at once, and light by it is patches:
+            // there the edge faces as the fine line does)
+            let nd = nrm_x[i] * lx + nrm_y[i] * ly;
+            let nd = if thick[i] < 1.0 && line[i] < 1.0 {
+                let (x, y) = (i % n, i / n);
+                let at = |x: usize, y: usize| line[y.min(n - 1) * n + x.min(n - 1)];
+                let (gx, gy) = (at(x + 1, y) - at(x.saturating_sub(1), y), at(x, y + 1) - at(x, y.saturating_sub(1)));
+                let l = (gx * gx + gy * gy).sqrt();
+                mix(if l > 1e-4 { -(gx * lx + gy * ly) / l } else { 0.0 }, nd, thick[i])
+            } else {
+                nd
+            };
             let edge = ((2.0 * (1.0 - line[i]) - 0.5) * tune.edge_sharp + 0.5).clamp(0.0, 1.0);
-            // (in a stroke thinner than the lens the edge faces nowhere in particular: it gets an even rim and no soft light,
-            // else the light there is patches)
+            // (and no soft light there)
             let glow = (2.0 * (1.0 - near[i])).clamp(0.0, 1.0) * (1.0 - 0.7 * sharp01) * thick[i];
-            let spec = mix(0.25, nd.max(0.0).powf(1.6) + (-nd).max(0.0).powf(2.4) * 0.65, thick[i]);
+            let spec = nd.max(0.0).powf(1.6) + (-nd).max(0.0).powf(2.4) * 0.65;
             let da = accum.c[3][i];
             // (the rim fades where the glass is already bright, so that it never blows out to white)
             let lum = if da > 1e-4 { (0.299 * accum.c[0][i] + 0.587 * accum.c[1][i] + 0.114 * accum.c[2][i]) / da } else { 0.0 };
@@ -2256,7 +2268,7 @@ mod tests {
         let ids: Vec<u32> = doc.layers().iter().map(|l| l.id).collect();
         for id in &ids {
             let p = &mut doc.find_mut(*id).unwrap().props_mut().default;
-            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: ShadowKind::Chromatic, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0 };
+            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: ShadowKind::Chromatic, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0, even: false };
         }
         // and a glass jar as a 3D layer (with its own shadow and fringe)
         if let Some(Kind::Layer(l)) = doc.find_mut(ids[0]).map(|n| &mut n.kind) {
@@ -2293,12 +2305,31 @@ mod tests {
     }
 
     #[test]
+    fn an_even_translucency_has_no_gradient_and_full_leaves_nothing_of_the_colour() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect x="8" y="8" width="48" height="48" fill="#ff0000"/></svg>"##;
+        let mut doc = import_svg("t", svg).unwrap();
+        let id = doc.layers()[0].id;
+        let mut shot = |even: bool, translucency: f32| {
+            let glass = Glass { enabled: true, specular: 0.0, refraction: 0.0, shadow: ShadowKind::None, translucency, even, ..Glass::default() };
+            doc.find_mut(id).unwrap().props_mut().default.glass = glass;
+            let img = bare().render(&doc, Appearance::Default, 128);
+            [px(&img, 64, 30)[3], px(&img, 64, 98)[3]]
+        };
+        let [top, bottom] = shot(false, 0.5);
+        assert!(top > bottom + 60, "a gradient: {top} {bottom}");
+        let [top, bottom] = shot(true, 0.5);
+        assert!(top == bottom && top.abs_diff(128) < 3, "even: {top} {bottom}");
+        assert_eq!(shot(true, 1.0), [0, 0]);
+    }
+
+    #[test]
     fn the_card_draws_what_the_processor_draws() {
         let mut doc = import_svg("t", ICON).unwrap();
         let ids: Vec<u32> = doc.layers().iter().map(|l| l.id).collect();
         for (k, id) in ids.iter().enumerate() {
             let p = &mut doc.find_mut(*id).unwrap().props_mut().default;
-            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: if k == 0 { ShadowKind::Chromatic } else { ShadowKind::Neutral }, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0 };
+            p.glass = Glass { enabled: true, specular: 0.8, blur: 0.6, refraction: 0.7, translucency: 0.3, shadow: if k == 0 { ShadowKind::Chromatic } else { ShadowKind::Neutral }, shadow_amount: 0.5, bevel: 0.4, bevel_width: 0.5, inner_shadow: 0.3, glow: 0.3, exterior: 0.0, fringe: 0.0, even: false };
+            p.glass.even = k == 1;
             p.blend = if k == 2 { Blend::Overlay } else { Blend::Normal };
         }
         let group = doc.nodes[1].id;

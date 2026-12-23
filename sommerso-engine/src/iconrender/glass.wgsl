@@ -722,12 +722,23 @@ fn specular(@builtin(global_invocation_id) g: vec3<u32>) {
     let a = alphas[aat(ps[z].src, i)];
     if a <= 0.0 && ps[z].exterior <= 0.0 { return; }
     let nrm = planes[at(ps[z].src2, i)].xy;
-    // (none in a stroke thinner than the lens: an even rim and no soft light there, else the light is patches)
+    // (in a stroke thinner than the lens the lens's slope is that of both edges at once, and light by it is patches: there
+    // the edge faces as the fine line does, and there is no soft light)
     let thick = planes[at(ps[z].src2, i)].w;
-    let nd = nrm.x * ps[z].lx + nrm.y * ps[z].ly;
+    var nd = nrm.x * ps[z].lx + nrm.y * ps[z].ly;
+    if thick < 1.0 {
+        let l0 = aat(ps[z].src4, 0u);
+        let right = l0 + g.y * n + min(g.x + 1u, n - 1u);
+        let left = l0 + g.y * n + max(g.x, 1u) - 1u;
+        let below = l0 + min(g.y + 1u, n - 1u) * n + g.x;
+        let above = l0 + (max(g.y, 1u) - 1u) * n + g.x;
+        let d = vec2<f32>(alphas[right] - alphas[left], alphas[below] - alphas[above]);
+        let l = length(d);
+        nd = mix(select(0.0, -(d.x * ps[z].lx + d.y * ps[z].ly) / max(l, 1e-9), l > 1e-4), nd, thick);
+    }
     let edge = clamp((2.0 * (1.0 - alphas[aat(ps[z].src4, i)]) - 0.5) * ps[z].edge_sharp + 0.5, 0.0, 1.0);
     let halo = clamp(2.0 * (1.0 - alphas[aat(ps[z].src3, i)]), 0.0, 1.0) * (1.0 - 0.7 * ps[z].sharp01) * thick;
-    let spec = mix(0.25, spow(max(nd, 0.0), 1.6) + spow(max(-nd, 0.0), 2.4) * 0.65, thick);
+    let spec = spow(max(nd, 0.0), 1.6) + spow(max(-nd, 0.0), 2.4) * 0.65;
     let j = at(ps[z].dst, i);
     let acc = planes[j];
     let da = acc.w;

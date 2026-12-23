@@ -695,6 +695,7 @@ impl Job {
         self.peaks += 4;
         let g = p.glass;
         let glass = g.enabled;
+        let even = glass && g.even;
         let has_mask = (masked && self.mask_off.is_some()) as u32;
         let (lx, ly) = tune.light_dir();
         let sharp = tune.sharp.clamp(0.25, 2.5);
@@ -707,9 +708,10 @@ impl Job {
             pk,
             blend: p.blend.code() as u32,
             opacity: p.opacity,
-            see_through: if glass { TRANSLUCENT_FADE * g.translucency } else { 0.0 },
-            tr_top: self.layer_rows.map_or(0.0, |r| r[0]),
-            tr_span: self.layer_rows.map_or(0.0, |r| (r[1] - r[0]).max(1.0)),
+            see_through: if even { g.translucency } else if glass { TRANSLUCENT_FADE * g.translucency } else { 0.0 },
+            // (an even translucency: every row is far below the top, where the gradient has ended)
+            tr_top: if even { -2.0 } else { self.layer_rows.map_or(0.0, |r| r[0]) },
+            tr_span: if even { 1.0 } else { self.layer_rows.map_or(0.0, |r| (r[1] - r[0]).max(1.0)) },
             hue_mix: tune.hue_mix,
             edge_dark: tune.edge_dark,
             inner_dark: tune.inner_dark,
@@ -735,7 +737,7 @@ impl Job {
             fade: nf * 0.035,
             ..self.base()
         };
-        if self.layer_rows.is_none() && base.see_through > 0.0 {
+        if self.layer_rows.is_none() && !even && base.see_through > 0.0 {
             self.op(Pass::Rows, base);
         }
         if has_mask != 0 && !cut {

@@ -22,7 +22,7 @@ use std::io::{Cursor, Read, Write};
 pub const MIME: &str = "application/x-sommerso";
 /// What its file's name ends in.
 pub const EXTENSION: &str = "sommerso";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Nothing in the archive may unpack to more than this, nor may all of it together.
 const MOST: u64 = 256 << 20;
 
@@ -174,8 +174,8 @@ pub fn encode(doc: &IconDoc) -> Result<Vec<u8>, Error> {
     let mut assets = Assets::default();
     let layers = doc.nodes.iter().map(|n| assets.item(n)).collect();
     let file = File {
-        // (a program that knows only squares can still read those)
-        version: if doc.canvas == Canvas::WHOLE { 1 } else { VERSION },
+        // (the lowest that can say it, for older programs: 2 has canvases that are no plain square, 3 an even translucency)
+        version: if doc.has_even_glass() { VERSION } else if doc.canvas != Canvas::WHOLE { 2 } else { 1 },
         generator: concat!("Sommerso ", env!("CARGO_PKG_VERSION")).into(),
         canvas: doc.canvas.size,
         frame: (Canvas::of(doc.canvas.size[0], doc.canvas.size[1]) != doc.canvas).then_some(doc.canvas.frame),
@@ -366,6 +366,9 @@ mod tests {
             assert_eq!(head(&d).get("frame").is_some(), framed);
             assert_eq!(decode(&encode(&d).unwrap()).unwrap(), d);
         }
+        d.nodes[0].props_mut().default.glass.even = true;
+        assert_eq!(head(&d)["version"], 3);
+        assert_eq!(decode(&encode(&d).unwrap()).unwrap(), d);
         for bad in [[0.5, 0.0, 0.6, 1.0], [0.0, 0.0, 0.0, 1.0], [-0.1, 0.0, 0.5, 0.5]] {
             d.canvas.frame = bad;
             assert!(decode(&encode(&d).unwrap()).is_err(), "{bad:?}");
@@ -387,7 +390,7 @@ mod tests {
             z.write_all(json.as_bytes()).unwrap();
             decode(&z.finish().unwrap().into_inner())
         };
-        assert!(with("{\"version\":3}").unwrap_err().to_string().contains("newer"));
+        assert!(with("{\"version\":4}").unwrap_err().to_string().contains("newer"));
         assert!(with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":2,\"background\":{},\"layers\":[{\"id\":1,\"name\":\"a\",\"drawing\":\"../x.svg\",\"props\":{}}]}").unwrap_err().to_string().contains("missing"));
         let small = with("{\"version\":1,\"canvas\":[512,512],\"name\":\"x\",\"margin\":0,\"next_id\":1,\"background\":{},\"layers\":[]}").unwrap();
         assert_eq!(small.background, IconDoc::new("x").background, "what is not said has its default");
